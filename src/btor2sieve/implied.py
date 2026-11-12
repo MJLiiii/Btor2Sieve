@@ -28,6 +28,7 @@ from itertools import chain, combinations, islice
 
 import z3
 
+from .pono import walk
 from .vocabulary import Vocabulary, build_model_vocabulary, build_vocabulary, variable_ids
 
 
@@ -83,25 +84,42 @@ def _unsigned(value: z3.BitVecNumRef) -> int:
     return int(value.as_binary_string(), 2)  # Base 2 has no digit limit.
 
 
-def _vocabulary(hypothesis: z3.BoolRef, options: GenerationOptions) -> Vocabulary:
+def _budget(options: GenerationOptions) -> tuple[int | None, int | None]:
+    """The (max_terms, max_width) vocabulary limits; both None when uncapped."""
     if options.matched_budgets:
-        return build_vocabulary(hypothesis, options.max_terms, options.max_width)
-    return build_vocabulary(hypothesis)
+        return options.max_terms, options.max_width
+    return None, None
+
+
+def _vocabulary(hypothesis: z3.BoolRef, options: GenerationOptions) -> Vocabulary:
+    return build_vocabulary(hypothesis, *_budget(options))
+
+
+def _new_statistics(kind: str, vocabulary: Vocabulary, options: GenerationOptions,
+                    coverage: str, complete: bool) -> dict:
+    """Search statistics before any proposal; ``coverage`` names the uncapped profile."""
+    return dict(kind=kind, term_count=len(vocabulary.terms),
+                predicate_count=len(vocabulary.predicates), total_candidates=0,
+                discovery_queries=0, discovery_unknown=0, hypothesis_result=None,
+                complete=complete, reason=None,
+                coverage="budgeted" if options.matched_budgets else coverage,
+                budget_exhausted=[], selected_terms=len(vocabulary.subterms))
+
+
+def _take(candidates: Iterable[Candidate], options: GenerationOptions, stats: dict) -> list[Candidate]:
+    """Every candidate, or the first ``max_candidates`` under matched budgets."""
+    if not options.matched_budgets:
+        return list(candidates)
+    chosen = list(islice(candidates, options.max_candidates))
+    if len(chosen) == options.max_candidates:
+        stats["budget_exhausted"].append("max_candidates")
+    return chosen
 
 
 # --- Templates --------------------------------------------------------------
 
 def _contains(expr: z3.ExprRef, kinds: set[int]) -> bool:
-    pending, seen = [expr], set()
-    while pending:
-        item = pending.pop()
-        if item.get_id() in seen:
-            continue
-        seen.add(item.get_id())
-        if item.decl().kind() in kinds:
-            return True
-        pending.extend(item.children())
-    return False
+    return any(item.decl().kind() in kinds for item in walk(expr))
 
 
 def _family(expr: z3.BoolRef) -> str | None:
@@ -351,12 +369,7 @@ def discover_implied_candidates(
     options = options or GenerationOptions()
     check_options(options)
     vocabulary = _vocabulary(hypothesis, options)
-    stats = dict(kind="property-word-level", term_count=len(vocabulary.terms),
-                 predicate_count=len(vocabulary.predicates), total_candidates=0,
-                 discovery_queries=0, discovery_unknown=0, hypothesis_result=None,
-                 complete=False, reason=None,
-                 coverage="budgeted" if options.matched_budgets else "finite-cone",
-                 budget_exhausted=[], selected_terms=len(vocabulary.subterms))
+    stats = _new_statistics("property-word-level", vocabulary, options, "finite-cone", complete=False)
     discovery = ImpliedDiscovery([], stats)
     search = _Search(hypothesis, options, stats)
 
@@ -372,12 +385,7 @@ def discover_implied_candidates(
         return discovery
 
     candidates = _unique(chain(_semantic_facts(search, vocabulary), _templates(vocabulary)))
-    if options.matched_budgets:
-        discovery.candidates = list(islice(candidates, options.max_candidates))
-        if len(discovery.candidates) == options.max_candidates:
-            stats["budget_exhausted"].append("max_candidates")
-    else:
-        discovery.candidates = list(candidates)
+    discovery.candidates = _take(candidates, options, stats)
     stats["total_candidates"] = len(discovery.candidates)
     stats["complete"] = stats["discovery_unknown"] == 0
     return discovery
@@ -397,23 +405,9 @@ def discover_model_candidates(
     """
     options = options or GenerationOptions()
     check_options(options)
-    if options.matched_budgets:
-        vocabulary = build_model_vocabulary(init, step, options.max_terms, options.max_width)
-    else:
-        vocabulary = build_model_vocabulary(init, step)
-    stats = dict(kind="model-induction", term_count=len(vocabulary.terms),
-                 predicate_count=len(vocabulary.predicates), total_candidates=0,
-                 discovery_queries=0, discovery_unknown=0, hypothesis_result=None,
-                 complete=True, reason=None,
-                 coverage="budgeted" if options.matched_budgets else "finite-model-terms",
-                 budget_exhausted=[], selected_terms=len(vocabulary.subterms))
-    candidates = (_from_model(c) for c in _unique(_templates(vocabulary)))
-    if options.matched_budgets:
-        chosen = list(islice(candidates, options.max_candidates))
-        if len(chosen) == options.max_candidates:
-            stats["budget_exhausted"].append("max_candidates")
-    else:
-        chosen = list(candidates)
+    vocabulary = build_model_vocabulary(init, step, *_budget(options))
+    stats = _new_statistics("model-induction", vocabulary, options, "finite-model-terms", complete=True)
+    chosen = _take((_from_model(c) for c in _unique(_templates(vocabulary))), options, stats)
     if not chosen and not vocabulary.terms:
         stats["reason"] = "no current-state terms in the initial or transition formulas"
     stats["total_candidates"] = len(chosen)

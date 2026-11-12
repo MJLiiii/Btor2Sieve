@@ -24,7 +24,7 @@ from itertools import islice, zip_longest
 
 import z3
 
-from .pono import VARIABLE
+from .pono import VARIABLE, is_variable, walk
 
 
 @dataclass
@@ -42,28 +42,14 @@ _ATOMS = {z3.Z3_OP_EQ, z3.Z3_OP_DISTINCT, z3.Z3_OP_ULEQ, z3.Z3_OP_ULT, z3.Z3_OP_
 
 def variable_ids(expr: z3.ExprRef) -> tuple[int, ...]:
     """BTOR2 line IDs of the states and inputs an expression reads."""
-    found, seen, pending = set(), set(), [expr]
-    while pending:
-        term = pending.pop()
-        if term.get_id() in seen:
-            continue
-        seen.add(term.get_id())
-        if z3.is_const(term) and term.decl().kind() == z3.Z3_OP_UNINTERPRETED:
-            match = VARIABLE.fullmatch(str(term))
-            if match:
-                found.add(int(match[2]))
-        pending.extend(term.children())
-    return tuple(sorted(found))
-
-
-def _is_variable(term: z3.ExprRef) -> bool:
-    return z3.is_const(term) and term.decl().kind() == z3.Z3_OP_UNINTERPRETED
+    matches = (VARIABLE.fullmatch(str(term)) for term in walk(expr) if is_variable(term))
+    return tuple(sorted({int(match[2]) for match in matches if match}))
 
 
 def _one_bit_value(term: z3.ExprRef) -> bool:
     """A one-bit state, input, array read, or bit slice: a value, not circuit glue."""
     return (z3.is_bv(term) and term.size() == 1 and
-            (_is_variable(term) or z3.is_select(term) or z3.is_app_of(term, z3.Z3_OP_EXTRACT)))
+            (is_variable(term) or z3.is_select(term) or z3.is_app_of(term, z3.Z3_OP_EXTRACT)))
 
 
 def _as_bool(term: z3.ExprRef) -> z3.BoolRef | None:
@@ -152,16 +138,8 @@ def sort_width_allowed(sort: z3.SortRef, max_width: int | None) -> bool:
 
 def expression_width_allowed(expression: z3.ExprRef, max_width: int) -> bool:
     """Check every subterm, so a narrow result cannot hide wide operands."""
-    pending, seen = [expression], set()
-    while pending:
-        current = pending.pop()
-        if current.get_id() in seen:
-            continue
-        seen.add(current.get_id())
-        if not z3.is_bool(current) and not sort_width_allowed(current.sort(), max_width):
-            return False
-        pending.extend(current.children())
-    return True
+    return all(z3.is_bool(term) or sort_width_allowed(term.sort(), max_width)
+               for term in walk(expression))
 
 
 def subterms(root: z3.ExprRef) -> list[z3.ExprRef]:
@@ -197,7 +175,7 @@ def _select(candidates: list[z3.ExprRef], max_terms: int, max_width: int) -> lis
             bucket = None
         elif z3.is_bv_value(term):
             bucket = literals
-        elif _is_variable(term) or z3.is_select(term):
+        elif is_variable(term) or z3.is_select(term):
             bucket = anchors  # States, inputs and array reads of any width.
         elif z3.is_bv(term) and term.size() > 1:
             bucket = words
@@ -217,27 +195,25 @@ def build_vocabulary(hypothesis: z3.BoolRef, max_terms: int | None = None,
                      max_width: int | None = None) -> Vocabulary:
     """Collect P's terms; pass max_terms and max_width to bound the selection."""
     root = hypothesis.arg(0) if z3.is_not(hypothesis) else hypothesis  # P = not bad.
+    return _classify(_choose(subterms(root), max_terms, max_width))
+
+
+def _choose(order: list[z3.ExprRef], max_terms: int | None,
+            max_width: int | None) -> tuple[z3.ExprRef, ...]:
+    """All of ``order`` when uncapped; otherwise a budgeted, width-checked selection."""
     if max_terms is None:
-        chosen = tuple(subterms(root))
-    else:
-        chosen = tuple(term for term in select_subterms(root, max_terms, max_width)
-                       if expression_width_allowed(term, max_width))
-    return _classify(chosen)
+        return tuple(order)
+    return tuple(term for term in _select(order, max_terms, max_width)
+                 if expression_width_allowed(term, max_width))
 
 
 def _current_state_only(term: z3.ExprRef) -> bool:
     """True if every variable the term reads is a step-0 state (no input, no primed copy)."""
-    pending, seen = [term], set()
-    while pending:
-        item = pending.pop()
-        if item.get_id() in seen:
-            continue
-        seen.add(item.get_id())
-        if _is_variable(item):
+    for item in walk(term):
+        if is_variable(item):
             match = VARIABLE.fullmatch(str(item))
             if match is None or match[1] != "s":
                 return False
-        pending.extend(item.children())
     return True
 
 
@@ -256,12 +232,7 @@ def build_model_vocabulary(init: z3.BoolRef, step: z3.BoolRef, max_terms: int | 
             if term.get_id() not in seen and _current_state_only(term):
                 seen.add(term.get_id())
                 order.append(term)
-    if max_terms is None:
-        chosen = tuple(order)
-    else:
-        chosen = tuple(term for term in _select(order, max_terms, max_width)
-                       if expression_width_allowed(term, max_width))
-    return _classify(chosen)
+    return _classify(_choose(order, max_terms, max_width))
 
 
 def _classify(chosen: tuple[z3.ExprRef, ...]) -> Vocabulary:
