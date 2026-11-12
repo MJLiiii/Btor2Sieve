@@ -124,7 +124,7 @@ def _print_summary(report: dict, output: Path, matched: bool, method: str = "imp
         coverage = f"budgeted search {'completed' if complete else 'partial'}"
     else:
         coverage = f"{'complete' if complete else 'partial'} finite template coverage"
-    print(f"{'Induction' if method == 'induction' else 'Implied'} search: {counts['term_count']} native terms · "
+    print(f"{METHODS[method].label} search: {counts['term_count']} native terms · "
           f"{counts['total_candidates']} proposals · "
           f"{counts['discovery_queries']} discovery queries · "
           f"{counts['discovery_unknown']} discovery unknown · {coverage}")
@@ -133,10 +133,11 @@ def _print_summary(report: dict, output: Path, matched: bool, method: str = "imp
 
 def _extract(parser: argparse.ArgumentParser, args) -> int:
     options = _options(parser, args)
-    scope = "model" if args.method == "induction" else "property"
-    if args.scopes is not None and set(args.scopes.split(",")) != {scope}:
-        raise ValueError("the implied method supports only property scopes (P = not bad)"
-                         if scope == "property" else "the induction method supports only the model scope")
+    method = METHODS[args.method]
+    if args.scopes is not None and set(args.scopes.split(",")) != {method.scope}:
+        raise ValueError(f"the {method.name} method supports only property scopes (P = not bad)"
+                         if method.per_property else
+                         f"the {method.name} method supports only the {method.scope} scope")
     report = analyze(args.models, args.out, options, args.reuse, args.property_id, args.max_reuse,
                      pono=args.pono, pono_timeout=args.pono_timeout, method=args.method)
     write_report(report, args.out)
