@@ -58,36 +58,68 @@ def _smt2(solver: z3.Solver) -> str:
     return "(set-logic ALL)\n" + solver.to_smt2()
 
 
+def _check_limits(timeout_ms: int, rlimit: int) -> None:
+    if timeout_ms <= 0 or rlimit < 0:
+        raise ValueError("timeout_ms must be positive and rlimit nonnegative")
+
+
+@dataclass
+class _Outcome:
+    """One query run in a fresh solver."""
+    result: str            # sat, unsat or unknown
+    seconds: float
+    reason: str | None     # the solver's explanation when the result is unknown
+    solver: z3.Solver      # still holds the query, for _smt2 and the model
+
+
+def _timed_check(assertions: tuple[z3.BoolRef, ...] | list[z3.BoolRef], timeout_ms: int,
+                 rlimit: int, ctx: z3.Context | None, negated: z3.BoolRef | None = None) -> _Outcome:
+    """Check ``assertions`` (and ``not negated``) in a fresh solver.
+
+    Z3 recycles the IDs of freed terms, and those IDs show up in the
+    printed SMT-LIB (``let`` names) and steer later solver searches. So the
+    order in which terms are built, models read, queries printed and solvers
+    freed is part of what makes a report byte-for-byte reproducible. For that
+    reason ``not negated`` is built only after the solver exists, and the
+    SMT-LIB text is left to the caller, which prints it when it always has.
+    """
+    solver = _solver(timeout_ms, rlimit, ctx)
+    solver.add(*assertions, *(() if negated is None else (z3.Not(negated),)))
+    start = perf_counter()
+    result = str(solver.check())
+    seconds = perf_counter() - start
+    return _Outcome(result, seconds, solver.reason_unknown() if result == "unknown" else None, solver)
+
+
+def _witness(model: z3.ModelRef) -> dict[str, str]:
+    """A counterexample, by declaration name."""
+    return {str(d): str(model[d]) for d in sorted(model.decls(), key=str)}
+
+
 class Validator:
     """Check H once for vacuity; discharge every H / not-C query afresh."""
 
     def __init__(self, hypothesis: z3.BoolRef, timeout_ms: int = 1000, rlimit: int = 0):
         if not z3.is_bool(hypothesis):
             raise ValueError("hypothesis must be Boolean")
-        if timeout_ms <= 0 or rlimit < 0:
-            raise ValueError("timeout_ms must be positive and rlimit nonnegative")
+        _check_limits(timeout_ms, rlimit)
         self.hypothesis = hypothesis
         self.timeout_ms = timeout_ms
         self.rlimit = rlimit
-        solver = _solver(timeout_ms, rlimit, hypothesis.ctx)
-        solver.add(hypothesis)
-        start = perf_counter()
-        self.hypothesis_result = str(solver.check())
-        self.hypothesis_seconds = perf_counter() - start
-        self.hypothesis_reason = solver.reason_unknown() if self.hypothesis_result == "unknown" else None
-        self.hypothesis_smt2 = _smt2(solver)
+        outcome = _timed_check([hypothesis], timeout_ms, rlimit, hypothesis.ctx)
+        self.hypothesis_result = outcome.result
+        self.hypothesis_seconds = outcome.seconds
+        self.hypothesis_reason = outcome.reason
+        self.hypothesis_smt2 = _smt2(outcome.solver)
 
     def check(self, candidate: z3.BoolRef) -> ValidationResult:
         if not z3.is_bool(candidate):
             raise ValueError("candidate must be Boolean")
-        solver = _solver(self.timeout_ms, self.rlimit, self.hypothesis.ctx)
-        solver.add(self.hypothesis, z3.Not(candidate))
-        start = perf_counter()
-        result = solver.check()
-        elapsed = perf_counter() - start
-        status = {"sat": "rejected", "unsat": "accepted", "unknown": "unknown"}[str(result)]
-        reason = solver.reason_unknown() if result == z3.unknown else None
-        if result == z3.unsat:
+        outcome = _timed_check([self.hypothesis], self.timeout_ms, self.rlimit,
+                               self.hypothesis.ctx, negated=candidate)
+        status = {"sat": "rejected", "unsat": "accepted", "unknown": "unknown"}[outcome.result]
+        reason = outcome.reason
+        if outcome.result == "unsat":
             if self.hypothesis_result == "unsat":
                 status = "vacuous"
             elif self.hypothesis_result == "unknown":
@@ -95,11 +127,11 @@ class Validator:
                 status = "unknown"
                 reason = "implication unsat; hypothesis satisfiability unknown: " + str(self.hypothesis_reason)
         witness: dict[str, str] = {}
-        if result == z3.sat:
-            model = solver.model()
-            witness = {str(d): str(model[d]) for d in sorted(model.decls(), key=str)}
-        return ValidationResult(status, str(result), self.hypothesis_result, elapsed,
-                                _smt2(solver), witness, reason)
+        if outcome.result == "sat":
+            model = outcome.solver.model()  # Read before printing the query (see _timed_check).
+            witness = _witness(model)
+        return ValidationResult(status, outcome.result, self.hypothesis_result, outcome.seconds,
+                                _smt2(outcome.solver), witness, reason)
 
 
 @dataclass
@@ -135,31 +167,25 @@ class InductionValidator:
     def __init__(self, init: z3.BoolRef, step: z3.BoolRef, timeout_ms: int = 1000, rlimit: int = 0):
         if not (z3.is_bool(init) and z3.is_bool(step)):
             raise ValueError("init and step must be Boolean")
-        if timeout_ms <= 0 or rlimit < 0:
-            raise ValueError("timeout_ms must be positive and rlimit nonnegative")
+        _check_limits(timeout_ms, rlimit)
         self.init, self.step = init, step
         self.timeout_ms, self.rlimit = timeout_ms, rlimit
-        self.hypotheses: dict[str, dict] = {}
-        for name, formula in (("init", init), ("step", step)):
-            solver = _solver(timeout_ms, rlimit, init.ctx)
-            solver.add(formula)
-            start = perf_counter()
-            result = str(solver.check())
-            self.hypotheses[name] = {
-                "result": result, "seconds": perf_counter() - start,
-                "reason": solver.reason_unknown() if result == "unknown" else None,
-                "smt2": _smt2(solver)}
+        # Each solver is freed before the next check (see _timed_check).
+        self.hypotheses = {name: self._hypothesis(formula)
+                           for name, formula in (("init", init), ("step", step))}
         results = {h["result"] for h in self.hypotheses.values()}
         # Combined, for summaries: unsat if either is (vacuous), unknown if either is.
         self.hypothesis_result = "unsat" if "unsat" in results else "unknown" if "unknown" in results else "sat"
         self.hypothesis_seconds = sum(h["seconds"] for h in self.hypotheses.values())
 
+    def _hypothesis(self, formula: z3.BoolRef) -> dict:
+        outcome = _timed_check([formula], self.timeout_ms, self.rlimit, self.init.ctx)
+        return {"result": outcome.result, "seconds": outcome.seconds, "reason": outcome.reason,
+                "smt2": _smt2(outcome.solver)}
+
     def _query(self, kind: str, *assertions: z3.BoolRef) -> tuple[Query, z3.Solver]:
-        solver = _solver(self.timeout_ms, self.rlimit, self.init.ctx)
-        solver.add(*assertions)
-        start = perf_counter()
-        result = str(solver.check())
-        return Query(kind, result, perf_counter() - start, _smt2(solver)), solver
+        outcome = _timed_check(assertions, self.timeout_ms, self.rlimit, self.init.ctx)
+        return Query(kind, outcome.result, outcome.seconds, _smt2(outcome.solver)), outcome.solver
 
     def check(self, candidate: z3.BoolRef) -> InductionResult:
         if not z3.is_bool(candidate):
@@ -177,7 +203,7 @@ class InductionValidator:
             failed, solver = (("initiation", init_solver) if initiation.solver_result == "sat"
                               else ("consecution", step_solver))
             model = solver.model()
-            witness = {str(d): str(model[d]) for d in sorted(model.decls(), key=str)}
+            witness = _witness(model)
         elif "unknown" in results:
             status, solver_result = "unknown", "unknown"
             solver = init_solver if initiation.solver_result == "unknown" else step_solver
