@@ -44,11 +44,12 @@ relations are not added. Only property scopes are exposed by extraction.
 
 Do not insert property-derived candidates as BTOR2 `constraint` lines. For example, a wrapping counter starting at zero reaches 2 and violates `P = x < 2`. Although `P => x != 2`, assuming `x != 2` removes the first bad state. A future property-preserving transformation needs its own first-failure argument and validation. The extractor performs no such transformation.
 
-## Model-derived candidates (defined, not implemented)
+## Model-derived candidates (induction)
 
 C14 step 4 also asks for the obligation for candidates derived directly from
-the model rather than from a property. It is defined here; extraction does not
-generate or validate such candidates, and no reported count includes them.
+the model rather than from a property. `--method induction` implements it;
+the default `--method implied` is unchanged, and its counts never include
+model-derived candidates.
 
 Notation, all as Pono reads the model:
 
@@ -78,6 +79,45 @@ that is not inductive by itself is rejected; mutual induction over a candidate
 set (Houdini) would accept more, at the cost of each obligation depending on the
 final set. Missing `init` or `next` assignments leave variables unconstrained,
 so they can only cause rejection, never unsound acceptance.
+
+**Reading I, A and T.** `read_transition_system` in `pono.py` has Pono supply
+all three, so the method still has no BTOR2 interpreter of its own. It writes a
+copy of the model without its `bad`, `fair` and `justice` lines, appends one
+constant-false `bad` with fresh IDs (Pono's BMC needs a property, and it is never
+used), and runs `pono -e bmc -k 1 -p 0 --printing-smt-solver --logging-smt-solver`.
+Pono asserts `I and A` at step 0 before its first `(push`, and `T and A and A'`
+right after its first `(pop`. It adds each `constraint` to both formulas, at
+both steps. Variables `state<ID>@0` and `input<ID>@0` are renamed `s_<ID>` and
+`i_<ID>`, and their `@1` copies are renamed `s_<ID>__next` and `i_<ID>__next`. `prime` in `pono.py`
+forms `C'` with the same names. A model without states gives `true` for both.
+
+**Candidates.** `discover_model_candidates` in `implied.py` runs the property
+method's finite templates (see below) over a different vocabulary:
+`build_model_vocabulary` keeps the subterms of `I and A` and `T and A and A'` that
+read step-0 states only. These are the initial values, the operands of next-state functions, and
+state-only constraint terms; inputs and primed variables are dropped. Origin is
+`model:syntax`. There is no SMT-guided endpoint or mask search, because that search is a
+property-only procedure. Budgets behave as in the property method.
+
+**Evidence.** Each model has one scope, `model`. `InductionValidator` in
+`validation.py` checks `I and A` and `A and T and A'` once each for
+satisfiability, and saves them as the hypotheses `model:init` and `model:step`.
+For every candidate it runs initiation and consecution in fresh solvers:
+
+| Initiation / consecution | `I and A`, `A and T and A'` | Reported status |
+| --- | --- | --- |
+| either SAT | any | rejected, with the counterexample and `failed_query` |
+| either UNKNOWN, neither SAT | any | unknown, with reason |
+| both UNSAT | either UNSAT | vacuous, excluded from accepted counts |
+| both UNSAT | either UNKNOWN | unknown: non-vacuity unresolved |
+| both UNSAT | both SAT | accepted |
+
+Both queries always run, so every record lists two files in `obligations`
+(`<id>-initiation.smt2` and `<id>-consecution.smt2`, each with its own result and
+SHA-256). `replay` checks each one separately, along with the two hypotheses.
+`--reuse` and `--property` do not apply. `verify` refuses induction reports for
+now: their accepted facts would be added as plain `constraint C`, not
+`constraint (b or C)`, and that experiment is not yet built.
 
 ## Property word-level implied constraints
 

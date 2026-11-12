@@ -21,8 +21,15 @@ def replay(path: Path, *, backend: str = "z3", timeout_ms: int = 5000,
     data = json.loads(report_path.read_text())
     root = report_path.parent.resolve()
     checks = []
-    selected = [dict(r, kind="implication") for r in data["records"]
-                if not accepted_only or r["status"] == "accepted"]
+    selected = []
+    for r in data["records"]:
+        if accepted_only and r["status"] != "accepted":
+            continue
+        if "obligations" in r:  # Induction: initiation and consecution, each replayed on its own.
+            selected.extend({"id": f"{r['id']}:{o['kind']}", "kind": o["kind"], **o}
+                            for o in r["obligations"])
+        else:
+            selected.append(dict(r, kind="implication"))
     # Replay the antecedents as well: UNSAT implication alone does not establish
     # the non-vacuity required by an accepted result.
     for model in data["models"]:

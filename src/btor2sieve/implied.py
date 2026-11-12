@@ -28,7 +28,7 @@ from itertools import chain, combinations, islice
 
 import z3
 
-from .vocabulary import Vocabulary, build_vocabulary, variable_ids
+from .vocabulary import Vocabulary, build_model_vocabulary, build_vocabulary, variable_ids
 
 
 FAMILIES = (
@@ -129,6 +129,10 @@ def _family(expr: z3.BoolRef) -> str | None:
 
 def _proposal(expr: z3.BoolRef, family: str | None = None) -> Candidate:
     return Candidate(expr, family or _family(expr), "implied:syntax", variable_ids(expr))
+
+
+def _from_model(candidate: Candidate) -> Candidate:
+    return Candidate(candidate.expr, candidate.family, "model:syntax", candidate.source_nodes)
 
 
 def _templates(vocabulary: Vocabulary) -> Iterator[Candidate]:
@@ -377,3 +381,40 @@ def discover_implied_candidates(
     stats["total_candidates"] = len(discovery.candidates)
     stats["complete"] = stats["discovery_unknown"] == 0
     return discovery
+
+
+# --- Model-derived (induction) candidates ------------------------------------
+
+def discover_model_candidates(
+    init: z3.BoolRef, step: z3.BoolRef, options: GenerationOptions | None = None,
+) -> ImpliedDiscovery:
+    """Propose candidates over the model's current-state terms (untrusted).
+
+    The same finite templates run over terms of I and A and of A and T and A'
+    (see ``build_model_vocabulary``). There is no SMT-guided discovery: its
+    endpoint and mask search is a property-only procedure. Every proposal
+    must still pass the induction check in ``validation.InductionValidator``.
+    """
+    options = options or GenerationOptions()
+    check_options(options)
+    if options.matched_budgets:
+        vocabulary = build_model_vocabulary(init, step, options.max_terms, options.max_width)
+    else:
+        vocabulary = build_model_vocabulary(init, step)
+    stats = dict(kind="model-induction", term_count=len(vocabulary.terms),
+                 predicate_count=len(vocabulary.predicates), total_candidates=0,
+                 discovery_queries=0, discovery_unknown=0, hypothesis_result=None,
+                 complete=True, reason=None,
+                 coverage="budgeted" if options.matched_budgets else "finite-model-terms",
+                 budget_exhausted=[], selected_terms=len(vocabulary.subterms))
+    candidates = (_from_model(c) for c in _unique(_templates(vocabulary)))
+    if options.matched_budgets:
+        chosen = list(islice(candidates, options.max_candidates))
+        if len(chosen) == options.max_candidates:
+            stats["budget_exhausted"].append("max_candidates")
+    else:
+        chosen = list(candidates)
+    if not chosen and not vocabulary.terms:
+        stats["reason"] = "no current-state terms in the initial or transition formulas"
+    stats["total_candidates"] = len(chosen)
+    return ImpliedDiscovery(chosen, stats)

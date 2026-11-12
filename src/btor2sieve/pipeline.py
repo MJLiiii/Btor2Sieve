@@ -7,6 +7,11 @@ For every model and every bad directive (property scope):
 2. A fresh ``Validator`` checks each one under exactly that P.
 3. Every query is saved as a standalone SMT-LIB obligation with its SHA-256.
 
+With ``method="induction"`` there is one scope per model instead: Pono
+supplies I and A, and A and T and A' (``pono.read_transition_system``),
+``discover_model_candidates`` proposes candidates from them, and an
+``InductionValidator`` checks initiation and consecution for each.
+
 A model that fails part-way is rolled back completely (records and files),
 and the next model is still analyzed.
 """
@@ -23,15 +28,18 @@ from time import perf_counter
 import z3
 
 from . import __version__
-from .pono import PonoModel, features, pono_identity, read_model, symbols
+from .pono import PonoModel, features, pono_identity, read_model, read_transition_system, symbols
 from .implied import (BUDGET_NAMES, FAMILIES, Candidate, GenerationOptions, check_options,
-                      discover_implied_candidates)
+                      discover_implied_candidates, discover_model_candidates)
 from .reporting import STATUSES
-from .validation import Scope, Validator, property_scopes
+from .validation import InductionValidator, Scope, Validator, property_scopes
 
 
+METHODS = ("implied", "induction")
 SCOPE_DESCRIPTIONS = {
     "property": "P = not selected bad; no environment or reachability assumptions",
+    "model": ("Induction over the model: initiation (I and A and not C) and consecution "
+              "(C and A and T and A' and not C') must both be UNSAT"),
 }
 
 
@@ -44,8 +52,21 @@ def budget_policy(options: GenerationOptions) -> str:
 
 
 def _configuration(options: GenerationOptions, reuse: bool, property_id: int | None,
-                   max_reuse: int) -> dict:
+                   max_reuse: int, method: str = "implied") -> dict:
     matched = options.matched_budgets
+    if method == "induction":
+        return {
+            **{name: getattr(options, name) if matched else None for name in BUDGET_NAMES},
+            "timeout_ms": options.timeout_ms, "method": "induction", "matched_budgets": matched,
+            "scopes": ["model"], "reuse": False, "property_id": None, "max_reuse": None,
+            "budget_policy": budget_policy(options),
+            "constraint_families": list(FAMILIES),
+            "implied_workflow": "model-induction-budgeted-v1" if matched else "model-induction-v1",
+            "implied_families": list(FAMILIES),
+            "implied_vocabulary": (
+                "current-state subterms of Pono's initial and transition formulas"
+                + (", budgeted selection" if matched else "")),
+        }
     return {
         # Unenforced budgets are recorded as null.
         **{name: getattr(options, name) if matched else None for name in BUDGET_NAMES},
@@ -63,10 +84,15 @@ def _configuration(options: GenerationOptions, reuse: bool, property_id: int | N
 
 def analyze(paths: list[Path], output: Path, options: GenerationOptions, reuse: bool = False,
             property_id: int | None = None, max_reuse: int = 100, pono: str = "pono",
-            pono_timeout: float = 300.0) -> dict:
+            pono_timeout: float = 300.0, method: str = "implied") -> dict:
     """Analyze each model, continuing after input errors. Never overwrite a run."""
     if not paths:
         raise ValueError("provide at least one BTOR2 file")
+    if method not in METHODS:
+        raise ValueError(f"unknown method: {method}")
+    if method == "induction" and (reuse or property_id is not None):
+        raise ValueError("the induction method checks the model, not properties: "
+                         "--reuse and --property do not apply")
     if max_reuse <= 0:
         raise ValueError("max_reuse must be positive")
     if pono_timeout <= 0:
@@ -81,9 +107,11 @@ def analyze(paths: list[Path], output: Path, options: GenerationOptions, reuse: 
         "tool": {"name": "Btor2Sieve", "version": __version__, "python": platform.python_version(),
                  "z3": z3.get_version_string(), "platform": platform.platform()},
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "configuration": _configuration(options, reuse, property_id, max_reuse),
+        "configuration": _configuration(options, reuse, property_id, max_reuse, method),
         "frontend": {"name": "pono", "pono": identity,
-                     "role": "Pono parses every model and supplies each property P"},
+                     "role": ("Pono parses every model and supplies I and A, and A and T and A'"
+                              if method == "induction" else
+                              "Pono parses every model and supplies each property P")},
         "models": [], "summaries": [], "records": [], "errors": [],
         "scope_definitions": SCOPE_DESCRIPTIONS,
         "trust_boundary": "Pono's BTOR2 frontend and the SMT solver; replayable obligations are not proof certificates",
@@ -93,8 +121,12 @@ def analyze(paths: list[Path], output: Path, options: GenerationOptions, reuse: 
         model_id = f"m{index:04d}"
         partial = {"models": [], "summaries": [], "records": []}
         try:
-            _analyze_model(path, model_id, output, options, reuse, property_id, max_reuse, partial,
-                           identity["path"], pono_timeout)
+            if method == "induction":
+                _analyze_model_induction(path, model_id, output, options, partial, identity["path"],
+                                         pono_timeout)
+            else:
+                _analyze_model(path, model_id, output, options, reuse, property_id, max_reuse, partial,
+                               identity["path"], pono_timeout)
         except (OSError, ValueError, z3.Z3Exception) as exc:
             # Roll back the whole model so counts never mix complete and partial work.
             report["errors"].append({"model": str(path), "error": str(exc),
@@ -143,12 +175,35 @@ class _Evidence:
         self.records.append(row)
         return row
 
+    def check_induction(self, validator: InductionValidator, candidate: Candidate) -> dict:
+        """Check one model-derived candidate; save both obligations and record the result."""
+        result = validator.check(candidate.expr)
+        self.count += 1
+        record_id = f"{self.model_id}-{self.count:05d}"
+        obligations = [{"kind": query.kind, "solver_result": query.solver_result,
+                        **self.write(f"obligations/{record_id}-{query.kind}.smt2", query.smt2)}
+                       for query in result.queries]
+        row = {
+            "id": record_id, "model_id": self.model_id, "model": str(self.path),
+            "scope": "model", "property_id": None,
+            "family": candidate.family, "origin": candidate.origin,
+            "source_nodes": list(candidate.source_nodes), "expression": candidate.expr.sexpr(),
+            "status": result.status, "solver_result": result.solver_result,
+            "hypothesis_result": result.hypothesis_result,
+            "validation_seconds": result.duration_seconds, "counterexample": result.counterexample,
+            "failed_query": result.failed, "reason": result.reason,
+            # The report links the consecution file; replay checks every entry of `obligations`.
+            "obligation": obligations[-1]["obligation"], "sha256": obligations[-1]["sha256"],
+            "obligations": obligations,
+            "reuse_from": None,
+            "syntactically_same_as_hypothesis": False,
+        }
+        self.records.append(row)
+        return row
+
 
 def _model_entry(path: Path, model_id: str, model: PonoModel, options: GenerationOptions) -> dict:
-    entry = {"id": model_id, "path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-             "features": features(model.lines), "pono_seconds": model.seconds,
-             "symbols": symbols(model.lines),
-             "warnings": [], "scopes": []}
+    entry = _entry_base(path, model_id, model.lines, model.seconds)
     if not model.bad_ids:
         entry["warnings"].append("No bad-state properties: no property scopes were analyzed.")
     if entry["features"]["liveness_nodes"]:
@@ -165,8 +220,50 @@ def _model_entry(path: Path, model_id: str, model: PonoModel, options: Generatio
     return entry
 
 
+def _entry_base(path: Path, model_id: str, lines: list, seconds: float) -> dict:
+    return {"id": model_id, "path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "features": features(lines), "pono_seconds": seconds, "symbols": symbols(lines),
+            "warnings": [], "scopes": []}
+
+
+def _analyze_model_induction(path: Path, model_id: str, output: Path, options: GenerationOptions,
+                             report: dict, pono: str, pono_timeout: float = 300.0) -> None:
+    """Propose candidates from the model and check each for 1-induction."""
+    system = read_transition_system(pono, path, timeout=pono_timeout)
+    entry = _entry_base(path, model_id, system.lines, system.seconds)
+    if entry["features"]["liveness_nodes"]:
+        entry["warnings"].append("Safety analysis only: fair/justice nodes are recorded, not assumed.")
+    entry["warnings"].append(
+        "Model-derived candidates: an accepted C holds in every reachable state of the model "
+        "under its environment constraints (1-induction). True invariants that are not "
+        "inductive on their own are rejected.")
+    report["models"].append(entry)
+    evidence = _Evidence(output, model_id, path, report["records"])
+    validator = InductionValidator(system.init, system.step, options.timeout_ms)
+    # Both non-vacuity checks are replayed like a property's hypothesis.
+    for name, formula in (("init", system.init), ("step", system.step)):
+        hypothesis = validator.hypotheses[name]
+        entry["scopes"].append({
+            "name": f"model:{name}", "property_id": None, "hypothesis": formula.sexpr(),
+            "hypothesis_result": hypothesis["result"], "hypothesis_seconds": hypothesis["seconds"],
+            "hypothesis_reason": hypothesis["reason"],
+            **evidence.write(f"obligations/{model_id}-model-{name}-hypothesis.smt2", hypothesis["smt2"])})
+    start = perf_counter()
+    discovery = discover_model_candidates(system.init, system.step, options)
+    extraction_seconds = perf_counter() - start
+    rows = []
+    for candidate in discovery.candidates:
+        if candidate.family not in FAMILIES:
+            raise ValueError(f"unsupported constraint family: {candidate.family}")
+        rows.append(evidence.check_induction(validator, candidate))
+    scope = Scope("model", system.init, None)
+    report["summaries"].append(_scope_summary(model_id, path, scope, entry, rows, validator,
+                                              extraction_seconds, discovery.statistics))
+
+
 def _scope_summary(model_id: str, path: Path, scope: Scope, entry: dict, rows: list[dict],
-                   validator: Validator, extraction_seconds: float, search: dict) -> dict:
+                   validator: Validator | InductionValidator, extraction_seconds: float,
+                   search: dict) -> dict:
     counts = Counter(row["status"] for row in rows)
     families: dict[str, Counter] = {}
     for row in rows:

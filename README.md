@@ -88,9 +88,15 @@ signed/unsigned bounds and known-bit masks. Proposals are untrusted: a candidate
 is **accepted** only when `P and not C` is UNSAT and `P` itself is SAT, checked
 by a fresh solver. The validator never assumes initialization, transitions,
 environment constraints, other properties, or previously accepted facts.
-The obligation for candidates derived directly from the model (an inductive
-invariant check) is [defined in the methods](docs/METHODS.md#model-derived-candidates-defined-not-implemented)
-but not yet implemented.
+Candidates derived directly from the model are checked by `--method induction`
+instead. A candidate `C` over the current state is accepted only when initiation
+(`I and A and not C`) and consecution (`C and A and T and A' and not C'`) are both
+UNSAT. That makes `C` a 1-inductive invariant of the constrained model. See
+[the methods](docs/METHODS.md#model-derived-candidates-induction):
+
+```bash
+btor2sieve extract examples/counter.btor2 --method induction --out results/counter-induction
+```
 
 This follows the property-implied word-level direction in [C14](docs/C14.pdf),
 page 1, adapting the motivation of *Speeding up Model Checking by Exploiting

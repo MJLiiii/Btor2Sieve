@@ -13,16 +13,19 @@ from typing import TYPE_CHECKING
 
 import z3
 
+from .pono import prime
+
 if TYPE_CHECKING:
     from .pono import PonoModel
 
 
 @dataclass
 class Scope:
-    """One proof context: the hypothesis P = not bad for a single bad directive."""
+    """One proof context: P = not bad for a single bad directive, or the model
+    itself (name "model", no property) for induction candidates."""
     name: str
     hypothesis: z3.BoolRef
-    property_id: int
+    property_id: int | None
 
 
 def property_scopes(model: PonoModel) -> list[Scope]:
@@ -97,6 +100,105 @@ class Validator:
             witness = {str(d): str(model[d]) for d in sorted(model.decls(), key=str)}
         return ValidationResult(status, str(result), self.hypothesis_result, elapsed,
                                 _smt2(solver), witness, reason)
+
+
+@dataclass
+class Query:
+    """One SMT obligation of an induction check."""
+    kind: str             # "initiation" or "consecution"
+    solver_result: str
+    seconds: float
+    smt2: str
+
+
+@dataclass
+class InductionResult:
+    status: str
+    solver_result: str    # sat if either query is sat, unsat if both are, else unknown
+    hypothesis_result: str
+    duration_seconds: float
+    queries: list[Query]
+    counterexample: dict[str, str] = field(default_factory=dict)
+    failed: str | None = None  # the query whose counterexample rejects C
+    reason: str | None = None
+
+
+class InductionValidator:
+    """Check a model-derived candidate C for 1-induction, each query in a fresh solver.
+
+    ``init`` is I and A; ``step`` is A and T and A', with step-1 variables
+    named by ``pono.prime``. C is accepted only when initiation
+    (init and not C) and consecution (C and step and not C') are both UNSAT,
+    and init and step are each SAT (otherwise the result is vacuous).
+    """
+
+    def __init__(self, init: z3.BoolRef, step: z3.BoolRef, timeout_ms: int = 1000, rlimit: int = 0):
+        if not (z3.is_bool(init) and z3.is_bool(step)):
+            raise ValueError("init and step must be Boolean")
+        if timeout_ms <= 0 or rlimit < 0:
+            raise ValueError("timeout_ms must be positive and rlimit nonnegative")
+        self.init, self.step = init, step
+        self.timeout_ms, self.rlimit = timeout_ms, rlimit
+        self.hypotheses: dict[str, dict] = {}
+        for name, formula in (("init", init), ("step", step)):
+            solver = _solver(timeout_ms, rlimit, init.ctx)
+            solver.add(formula)
+            start = perf_counter()
+            result = str(solver.check())
+            self.hypotheses[name] = {
+                "result": result, "seconds": perf_counter() - start,
+                "reason": solver.reason_unknown() if result == "unknown" else None,
+                "smt2": _smt2(solver)}
+        results = {h["result"] for h in self.hypotheses.values()}
+        # Combined, for summaries: unsat if either is (vacuous), unknown if either is.
+        self.hypothesis_result = "unsat" if "unsat" in results else "unknown" if "unknown" in results else "sat"
+        self.hypothesis_seconds = sum(h["seconds"] for h in self.hypotheses.values())
+
+    def _query(self, kind: str, *assertions: z3.BoolRef) -> tuple[Query, z3.Solver]:
+        solver = _solver(self.timeout_ms, self.rlimit, self.init.ctx)
+        solver.add(*assertions)
+        start = perf_counter()
+        result = str(solver.check())
+        return Query(kind, result, perf_counter() - start, _smt2(solver)), solver
+
+    def check(self, candidate: z3.BoolRef) -> InductionResult:
+        if not z3.is_bool(candidate):
+            raise ValueError("candidate must be Boolean")
+        initiation, init_solver = self._query("initiation", self.init, z3.Not(candidate))
+        consecution, step_solver = self._query("consecution", candidate, self.step,
+                                               z3.Not(prime(candidate)))
+        queries = [initiation, consecution]
+        elapsed = sum(q.seconds for q in queries)
+        results = [q.solver_result for q in queries]
+        witness: dict[str, str] = {}
+        failed = reason = None
+        if "sat" in results:
+            status, solver_result = "rejected", "sat"
+            failed, solver = (("initiation", init_solver) if initiation.solver_result == "sat"
+                              else ("consecution", step_solver))
+            model = solver.model()
+            witness = {str(d): str(model[d]) for d in sorted(model.decls(), key=str)}
+        elif "unknown" in results:
+            status, solver_result = "unknown", "unknown"
+            solver = init_solver if initiation.solver_result == "unknown" else step_solver
+            kind = "initiation" if initiation.solver_result == "unknown" else "consecution"
+            reason = f"{kind} unknown: {solver.reason_unknown()}"
+        else:
+            solver_result = "unsat"
+            unsat = [name for name, h in self.hypotheses.items() if h["result"] == "unsat"]
+            unknown = [name for name, h in self.hypotheses.items() if h["result"] == "unknown"]
+            if unsat:
+                status = "vacuous"
+                reason = f"{' and '.join(unsat)} unsatisfiable"
+            elif unknown:
+                # Both queries are proved, but non-vacuity remains unestablished.
+                status = "unknown"
+                reason = "initiation and consecution unsat; satisfiability unknown for " + \
+                    ", ".join(f"{name}: {self.hypotheses[name]['reason']}" for name in unknown)
+            else:
+                status = "accepted"
+        return InductionResult(status, solver_result, self.hypothesis_result, elapsed, queries,
+                               witness, failed, reason)
 
 
 @dataclass

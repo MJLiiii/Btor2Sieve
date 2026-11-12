@@ -126,15 +126,22 @@ class PonoModel:
         return [line.id for line in self.lines if line.op == "bad"]
 
 
-def _read_bad_assertion(command: list[str], timeout: float) -> tuple[list[str], str]:
-    """Stream Pono's query dump; return its declarations and the first assertion after `(push 1)`.
+def _read_dump(command: list[str], timeout: float, until: str, what: str) -> tuple[list[str], dict[str, list[str]]]:
+    """Stream Pono's BMC query dump and sort its top-level assertions by phase.
+
+    Phases, in the order Pono prints them: ``init`` (before the first
+    ``(push``: I and A at step 0), ``bad`` (inside the first push: the bad at
+    step 0), ``step`` (after the first ``(pop``: T, A and A' between steps 0
+    and 1). Reading stops at the first ``bad`` assertion when ``until`` is
+    ``"bad"``, or at the second push when it is ``"step"``.
 
     Pono prints parse errors on stdout and the dump on stderr, so both are read
     as one stream, and any other message becomes part of the error.
     """
     declarations: list[str] = []
     messages: list[str] = []
-    seen_push = False
+    phases: dict[str, list[str]] = {"init": [], "bad": [], "step": []}
+    phase, finished = "init", False
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     # Kill from a timer: a silent Pono would otherwise block the read forever.
     timer = threading.Timer(timeout, process.kill)
@@ -145,9 +152,16 @@ def _read_bad_assertion(command: list[str], timeout: float) -> tuple[list[str], 
             if line.startswith("(declare-fun "):
                 declarations.append(line.rstrip("\n"))
             elif line.startswith("(push"):
-                seen_push = True
-            elif seen_push and line.startswith("(assert "):
-                return declarations, line.rstrip("\n")
+                if phase == "step":
+                    finished = True  # Every step assertion has been printed.
+                    break
+                phase = "bad" if phase == "init" else phase
+            elif line.startswith("(pop"):
+                phase = "step" if phase == "bad" else phase
+            elif line.startswith("(assert "):
+                phases[phase].append(line.rstrip("\n"))
+                if phase == "bad" and until == "bad":
+                    break
             elif not line.startswith("("):
                 messages.append(line.strip())
     finally:
@@ -155,10 +169,19 @@ def _read_bad_assertion(command: list[str], timeout: float) -> tuple[list[str], 
         timer.cancel()
         process.kill()
         process.wait()
+    # A timeout can cut off the step phase; a later push or Pono's own exit cannot.
+    if phases[until] and (until == "bad" or finished or not timed_out):
+        return declarations, phases
     if timed_out:
-        raise ValueError(f"Pono did not print the property within {timeout:g}s")
+        raise ValueError(f"Pono did not print {what} within {timeout:g}s")
     detail = "\n".join(m for m in messages if m not in {"error", "b0"})[-500:]
-    raise ValueError("Pono could not read the property" + (f": {detail}" if detail else ""))
+    raise ValueError(f"Pono could not read {what}" + (f": {detail}" if detail else ""))
+
+
+def _read_bad_assertion(command: list[str], timeout: float) -> tuple[list[str], str]:
+    """Return Pono's declarations and the first assertion after `(push 1)`."""
+    declarations, phases = _read_dump(command, timeout, "bad", "the property")
+    return declarations, phases["bad"][0]
 
 
 def free_constants(expr: z3.ExprRef) -> set[z3.ExprRef]:
@@ -236,6 +259,92 @@ def _parses_without_property(pono: str, path: Path, timeout: float) -> None:
 def check_readable(pono: str, path: Path, timeout: float = 300.0) -> None:
     """Raise ValueError unless Pono parses the file and reads every property."""
     read_model(pono, path, timeout=timeout)
+
+
+# --- Reading the transition system with Pono ----------------------------------
+
+# Lines left out before Pono reads the transition system: no property is
+# assumed, and liveness lines play no part. `init`, `next` and `constraint` stay.
+SYSTEM_DROPPED = frozenset({"bad", "fair", "justice"})
+NEXT = "__next"  # Suffix of a primed (step-1) variable: s_5 -> s_5__next.
+_PONO_STEP_VARIABLE = re.compile(r"(state|input)(\d+)@([01])")
+
+
+@dataclass
+class TransitionSystem:
+    """The model as Pono reads it, for model-derived (induction) candidates.
+
+    ``init`` is I and A at step 0, over ``s_<ID>`` and ``i_<ID>``. ``step`` is
+    A and T and A' between steps 0 and 1; step-1 variables are the primed
+    names ``s_<ID>__next`` and ``i_<ID>__next``.
+    """
+    path: Path
+    lines: list[Line]
+    init: z3.BoolRef
+    step: z3.BoolRef
+    seconds: float
+
+    @property
+    def bad_ids(self) -> list[int]:
+        return [line.id for line in self.lines if line.op == "bad"]
+
+
+def _conjunction(declarations: list[str], assertions: list[str], what: str) -> z3.BoolRef:
+    try:
+        formulas = z3.parse_smt2_string("\n".join([*declarations, *assertions]))
+    except z3.Z3Exception as exc:
+        raise ValueError(f"cannot read Pono's {what}: {exc}") from exc
+    formula = z3.And(*formulas) if len(formulas) != 1 else formulas[0]
+    pairs = []
+    for constant in free_constants(formula):
+        match = _PONO_STEP_VARIABLE.fullmatch(str(constant))
+        if match is None:
+            raise ValueError(f"Pono's {what} uses {constant}, which is not a state or input "
+                             "at step 0 or 1")
+        name = f"{match[1][0]}_{match[2]}" + (NEXT if match[3] == "1" else "")
+        pairs.append((constant, z3.Const(name, constant.sort())))
+    return z3.substitute(formula, *pairs) if pairs else formula
+
+
+def read_transition_system(pono: str, path: Path, timeout: float = 300.0) -> TransitionSystem:
+    """Have Pono read I and A, and A and T and A', from a model file.
+
+    Pono's BMC needs a property, so its `bad` lines are replaced by one
+    constant-false `bad` with fresh IDs; it is never used. At bound 1, Pono
+    asserts I and A before the first push and A and T and A' after the first
+    pop (it adds every `constraint` to both the initial and the transition
+    formula, at both steps).
+    """
+    start = perf_counter()
+    text = path.read_text()
+    lines = scan(text)
+    misread = sorted({line.op for line in lines} & MISREAD_BY_PONO)
+    if misread:
+        raise ValueError(f"{path}: uses {', '.join(misread)}, which Pono misreads "
+                         "(it rotates by the operand's line ID, not its value)")
+    first = max((line.id for line in lines), default=0) + 1
+    placeholder = [f"{first} sort bitvec 1", f"{first + 1} zero {first}", f"{first + 2} bad {first + 1}"]
+    with tempfile.TemporaryDirectory() as directory:
+        copy = Path(directory) / path.name
+        copy.write_text("\n".join([*without(text, lines, SYSTEM_DROPPED), *placeholder]) + "\n")
+        command = [pono, "-e", "bmc", "-k", "1", "-p", "0",
+                   "--printing-smt-solver", "--logging-smt-solver", str(copy)]
+        declarations, phases = _read_dump(command, timeout, "step", "the transition system")
+    if not phases["init"]:
+        raise ValueError("Pono printed no initial-state assertion")
+    init = _conjunction(declarations, phases["init"], "initial states")
+    step = _conjunction(declarations, phases["step"], "transition relation")
+    return TransitionSystem(path, lines, init, step, perf_counter() - start)
+
+
+def prime(expr: z3.ExprRef) -> z3.ExprRef:
+    """``expr`` one step later: every ``s_<ID>``/``i_<ID>`` becomes its ``__next`` copy."""
+    pairs = []
+    for constant in free_constants(expr):
+        if VARIABLE.fullmatch(str(constant)) is None:
+            raise ValueError(f"{constant} is not a current-step state or input")
+        pairs.append((constant, z3.Const(str(constant) + NEXT, constant.sort())))
+    return z3.substitute(expr, *pairs) if pairs else expr
 
 
 # --- Writing Z3 formulas back into BTOR2 ---------------------------------------

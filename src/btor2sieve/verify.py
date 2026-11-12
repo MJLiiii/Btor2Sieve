@@ -130,6 +130,8 @@ def run(input_path: Path, output: Path, *, pono: str = "pono", engines: list[str
         raise ValueError("bound and timeout must be positive")
     report_path = input_path / "results.json" if input_path.is_dir() else input_path
     data = json.loads(report_path.read_text())
+    if data.get("configuration", {}).get("method") == "induction":
+        raise ValueError("verify checks property-implied reports; induction reports are not supported yet")
     identity = pono_identity(pono)
     output.mkdir(parents=True, exist_ok=False)
     (output / "btor2").mkdir()

@@ -66,6 +66,15 @@ def _render_summary(row: dict) -> str:
     return _row(values)
 
 
+def _obligation_links(r: dict) -> str:
+    if "obligations" not in r:
+        return f'<a href="{_escape(r["obligation"])}">SMT obligation</a>'
+    failed = r.get("failed_query")
+    return " · ".join(f'<a href="{_escape(o["obligation"])}">{_escape(o["kind"])}</a> '
+                      f'({_escape(o["solver_result"])}{", counterexample" if o["kind"] == failed else ""})'
+                      for o in r["obligations"])
+
+
 def _render_record(r: dict) -> str:
     reuse = f' · reused from {_escape(r["reuse_from"])}' if r["reuse_from"] else ""
     reason = f'<p>{_escape(r["reason"])}</p>' if r["reason"] else ""
@@ -74,7 +83,7 @@ def _render_record(r: dict) -> str:
 <summary><span class="badge {_escape(r['status'])}">{_escape(r['status'])}</span>
 {_escape(Path(r['model']).name)} · {_escape(r['scope'])} · {_escape(r['family'])}{reuse}</summary>
 <pre>{_escape(r['expression'])}</pre><p>Origin: {_escape(r['origin'])} · BTOR2 nodes: {_escape(r['source_nodes'])}
- · {r['validation_seconds']:.5f}s · <a href="{_escape(r['obligation'])}">SMT obligation</a></p>{reason}{witness}</details>'''
+ · {r['validation_seconds']:.5f}s · {_obligation_links(r)}</p>{reason}{witness}</details>'''
 
 
 def _row(values: Iterable[object]) -> str:

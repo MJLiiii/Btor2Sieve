@@ -10,6 +10,10 @@ reads. A tautological or variable-free P gives an empty vocabulary.
   root keeps at most ``max_terms`` subterms per category, and drops any
   subterm whose bit-vector widths (including array index/element widths)
   exceed ``max_width``.
+
+Model-derived (induction) candidates use ``build_model_vocabulary`` instead:
+the same classification over the current-state subterms of the model's
+initial and transition formulas.
 """
 
 from __future__ import annotations
@@ -181,8 +185,12 @@ def select_subterms(root: z3.ExprRef, max_terms: int, max_width: int) -> list[z3
     takes them round-robin so that small budgets still see every category.
     Remaining slots go to one-bit values and arrays.
     """
+    return _select(subterms(root), max_terms, max_width)
+
+
+def _select(candidates: list[z3.ExprRef], max_terms: int, max_width: int) -> list[z3.ExprRef]:
     anchors, atoms, words, literals, fallback = [], [], [], [], []
-    for term in subterms(root):
+    for term in candidates:
         if z3.is_bool(term):
             bucket = atoms if _predicate(term) is not None else None
         elif not sort_width_allowed(term.sort(), max_width):
@@ -214,7 +222,50 @@ def build_vocabulary(hypothesis: z3.BoolRef, max_terms: int | None = None,
     else:
         chosen = tuple(term for term in select_subterms(root, max_terms, max_width)
                        if expression_width_allowed(term, max_width))
+    return _classify(chosen)
 
+
+def _current_state_only(term: z3.ExprRef) -> bool:
+    """True if every variable the term reads is a step-0 state (no input, no primed copy)."""
+    pending, seen = [term], set()
+    while pending:
+        item = pending.pop()
+        if item.get_id() in seen:
+            continue
+        seen.add(item.get_id())
+        if _is_variable(item):
+            match = VARIABLE.fullmatch(str(item))
+            if match is None or match[1] != "s":
+                return False
+        pending.extend(item.children())
+    return True
+
+
+def build_model_vocabulary(init: z3.BoolRef, step: z3.BoolRef, max_terms: int | None = None,
+                           max_width: int | None = None) -> Vocabulary:
+    """Collect current-state terms of the model for induction candidates.
+
+    The source is Pono's I and A (``init``) and A and T and A' (``step``):
+    init values, next-state functions and environment constraints. Only
+    subterms that read step-0 states alone are kept, since an induction
+    candidate talks about one state; inputs and primed variables are dropped.
+    """
+    order, seen = [], set()
+    for root in (init, step):
+        for term in subterms(root):
+            if term.get_id() not in seen and _current_state_only(term):
+                seen.add(term.get_id())
+                order.append(term)
+    if max_terms is None:
+        chosen = tuple(order)
+    else:
+        chosen = tuple(term for term in _select(order, max_terms, max_width)
+                       if expression_width_allowed(term, max_width))
+    return _classify(chosen)
+
+
+def _classify(chosen: tuple[z3.ExprRef, ...]) -> Vocabulary:
+    """Sort chosen subterms into numeric terms, words and predicates."""
     terms, words, predicates = [], [], []
     seen_terms, seen_predicates = set(), set()
     for term in chosen:

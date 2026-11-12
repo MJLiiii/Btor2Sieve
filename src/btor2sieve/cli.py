@@ -13,7 +13,7 @@ from . import __version__
 from . import verify as verification
 from .pono import ENGINES, features, pono_identity, read_model
 from .implied import BUDGET_NAMES, GenerationOptions
-from .pipeline import analyze
+from .pipeline import METHODS, analyze
 from .reporting import write_report
 from .replay import replay
 
@@ -37,9 +37,10 @@ def _parser() -> argparse.ArgumentParser:
         run = commands.add_parser(command, help="extract and validate " + ("one model" if command == "extract" else "a set of models"))
         run.add_argument("models", type=Path, nargs=1 if command == "extract" else "+")
         run.add_argument("--out", type=Path, required=True, help="new output directory (never overwritten)")
-        run.add_argument("--method", choices=("implied",), default="implied",
-                         help="property-implied extraction (the default and only method)")
-        run.add_argument("--scopes", help="property only (default); no model or reachability assumptions")
+        run.add_argument("--method", choices=METHODS, default="implied",
+                         help="implied (default): property-implied facts, P => C; induction: "
+                              "model-derived candidates checked for 1-induction")
+        run.add_argument("--scopes", help="property (implied) or model (induction); the only scope of each method")
         run.add_argument("--property", dest="property_id", type=_positive, help="select one bad directive ID")
         profile = run.add_mutually_exclusive_group()
         profile.add_argument("--matched-budgets", action="store_true",
@@ -108,7 +109,7 @@ def _options(parser: argparse.ArgumentParser, args) -> GenerationOptions:
                              matched_budgets=args.matched_budgets)
 
 
-def _print_summary(report: dict, output: Path, matched: bool) -> bool:
+def _print_summary(report: dict, output: Path, matched: bool, method: str = "implied") -> bool:
     """Print totals and return True if every property's search and validation completed."""
     base = [record for record in report["records"] if not record["reuse_from"]]
     accepted = sum(summary["accepted"] for summary in report["summaries"])
@@ -123,7 +124,7 @@ def _print_summary(report: dict, output: Path, matched: bool) -> bool:
         coverage = f"budgeted search {'completed' if complete else 'partial'}"
     else:
         coverage = f"{'complete' if complete else 'partial'} finite template coverage"
-    print(f"Implied search: {counts['term_count']} native terms · "
+    print(f"{'Induction' if method == 'induction' else 'Implied'} search: {counts['term_count']} native terms · "
           f"{counts['total_candidates']} proposals · "
           f"{counts['discovery_queries']} discovery queries · "
           f"{counts['discovery_unknown']} discovery unknown · {coverage}")
@@ -132,12 +133,14 @@ def _print_summary(report: dict, output: Path, matched: bool) -> bool:
 
 def _extract(parser: argparse.ArgumentParser, args) -> int:
     options = _options(parser, args)
-    if args.scopes is not None and set(args.scopes.split(",")) != {"property"}:
-        raise ValueError("the implied method supports only property scopes (P = not bad)")
+    scope = "model" if args.method == "induction" else "property"
+    if args.scopes is not None and set(args.scopes.split(",")) != {scope}:
+        raise ValueError("the implied method supports only property scopes (P = not bad)"
+                         if scope == "property" else "the induction method supports only the model scope")
     report = analyze(args.models, args.out, options, args.reuse, args.property_id, args.max_reuse,
-                     pono=args.pono, pono_timeout=args.pono_timeout)
+                     pono=args.pono, pono_timeout=args.pono_timeout, method=args.method)
     write_report(report, args.out)
-    complete = _print_summary(report, args.out, args.matched_budgets)
+    complete = _print_summary(report, args.out, args.matched_budgets, args.method)
     for error in report["errors"]:
         print(f"error: {error['model']}: {error['error']}", file=sys.stderr)
     return 1 if report["errors"] or not complete else 0
