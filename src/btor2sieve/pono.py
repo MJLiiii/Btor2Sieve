@@ -26,6 +26,7 @@ constraints back into BTOR2 (`Btor2Writer`) for `verify.py`.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterator
 import hashlib
 from pathlib import Path
 import re
@@ -50,7 +51,31 @@ PROPERTY_DROPPED = frozenset({"init", "constraint", "fair", "justice"})
 # ID instead of by its value (tests/test_pono.py demonstrates this).
 MISREAD_BY_PONO = frozenset({"rol", "ror"})
 _PONO_VARIABLE = re.compile(r"(state|input)(\d+)@0")
+_PONO_STEP_VARIABLE = re.compile(r"(state|input)(\d+)@([01])")
 VARIABLE = re.compile(r"([si])_(\d+)")
+NEXT = "__next"  # Suffix of a primed (step-1) variable: s_5 -> s_5__next.
+
+
+# --- Walking Z3 terms ----------------------------------------------------------
+
+def walk(expr: z3.ExprRef) -> Iterator[z3.ExprRef]:
+    """Yield every distinct subterm of ``expr`` once, depth first.
+
+    The order is unspecified; use ``vocabulary.subterms`` when order matters.
+    """
+    seen, pending = set(), [expr]
+    while pending:
+        term = pending.pop()
+        if term.get_id() in seen:
+            continue
+        seen.add(term.get_id())
+        yield term
+        pending.extend(term.children())
+
+
+def is_variable(term: z3.ExprRef) -> bool:
+    """True for a free constant (a state or input once Pono's names are renamed)."""
+    return z3.is_const(term) and term.decl().kind() == z3.Z3_OP_UNINTERPRETED
 
 
 # --- Lines of a model file ---------------------------------------------------
@@ -99,6 +124,22 @@ def features(lines: list[Line]) -> dict:
     }
 
 
+def _bad_ids(lines: list[Line]) -> list[int]:
+    """Line IDs of the `bad` lines, in file order (Pono's -p counts the same way)."""
+    return [line.id for line in lines if line.op == "bad"]
+
+
+def _load(path: Path) -> tuple[str, list[Line]]:
+    """Read and scan a model file, refusing operations Pono misreads."""
+    text = path.read_text()
+    lines = scan(text)
+    misread = sorted({line.op for line in lines} & MISREAD_BY_PONO)
+    if misread:
+        raise ValueError(f"{path}: uses {', '.join(misread)}, which Pono misreads "
+                         "(it rotates by the operand's line ID, not its value)")
+    return text, lines
+
+
 def symbols(lines: list[Line]) -> dict[str, str | None]:
     """User names of states and inputs (`<id> state <sort> <name>`)."""
     return {str(line.id): line.words[1] if len(line.words) > 1 else None
@@ -123,7 +164,7 @@ class PonoModel:
 
     @property
     def bad_ids(self) -> list[int]:
-        return [line.id for line in self.lines if line.op == "bad"]
+        return _bad_ids(self.lines)
 
 
 def _read_dump(command: list[str], timeout: float, until: str, what: str) -> tuple[list[str], dict[str, list[str]]]:
@@ -185,16 +226,24 @@ def _read_bad_assertion(command: list[str], timeout: float) -> tuple[list[str], 
 
 
 def free_constants(expr: z3.ExprRef) -> set[z3.ExprRef]:
-    found, seen, stack = set(), set(), [expr]
-    while stack:
-        term = stack.pop()
-        if term.get_id() in seen:
-            continue
-        seen.add(term.get_id())
-        if z3.is_const(term) and term.decl().kind() == z3.Z3_OP_UNINTERPRETED:
-            found.add(term)
-        stack.extend(term.children())
-    return found
+    return {term for term in walk(expr) if is_variable(term)}
+
+
+def _rename_variables(formula: z3.ExprRef, pattern: re.Pattern, subject: str,
+                      steps: str) -> z3.ExprRef:
+    """Rename Pono's variables: state12@0 -> s_12, input3@0 -> i_3, state12@1 -> s_12__next.
+
+    ``pattern`` decides which steps are allowed; any other free constant is an error.
+    """
+    pairs = []
+    for constant in free_constants(formula):
+        match = pattern.fullmatch(str(constant))
+        if match is None:
+            raise ValueError(f"{subject} uses {constant}, which is not a state or input at {steps}")
+        primed = match.re.groups == 3 and match[3] == "1"
+        name = f"{match[1][0]}_{match[2]}" + (NEXT if primed else "")
+        pairs.append((constant, z3.Const(name, constant.sort())))
+    return z3.substitute(formula, *pairs) if pairs else formula
 
 
 def _property(pono: str, path: Path, index: int, property_id: int, timeout: float) -> z3.BoolRef:
@@ -205,28 +254,15 @@ def _property(pono: str, path: Path, index: int, property_id: int, timeout: floa
         (bad,) = z3.parse_smt2_string("\n".join([*declarations, assertion]))
     except z3.Z3Exception as exc:
         raise ValueError(f"cannot read Pono's property {property_id}: {exc}") from exc
-    pairs = []
-    for constant in free_constants(bad):
-        match = _PONO_VARIABLE.fullmatch(str(constant))
-        if match is None:
-            raise ValueError(f"Pono's property {property_id} uses {constant}, "
-                             "which is not a state or input at step 0")
-        name = f"{match[1][0]}_{match[2]}"  # state12@0 -> s_12, input3@0 -> i_3
-        pairs.append((constant, z3.Const(name, constant.sort())))
-    return z3.Not(z3.substitute(bad, *pairs) if pairs else bad)
+    return z3.Not(_rename_variables(bad, _PONO_VARIABLE, f"Pono's property {property_id}", "step 0"))
 
 
 def read_model(pono: str, path: Path, *, property_ids: list[int] | None = None,
                timeout: float = 300.0) -> PonoModel:
     """Have Pono read every selected property of a model file."""
     start = perf_counter()
-    text = path.read_text()
-    lines = scan(text)
-    misread = sorted({line.op for line in lines} & MISREAD_BY_PONO)
-    if misread:
-        raise ValueError(f"{path}: uses {', '.join(misread)}, which Pono misreads "
-                         "(it rotates by the operand's line ID, not its value)")
-    bads = [line.id for line in lines if line.op == "bad"]  # File order; Pono's -p counts the same way.
+    text, lines = _load(path)
+    bads = _bad_ids(lines)
     selected = bads if property_ids is None else list(property_ids)
     for property_id in selected:
         if property_id not in bads:
@@ -266,8 +302,6 @@ def check_readable(pono: str, path: Path, timeout: float = 300.0) -> None:
 # Lines left out before Pono reads the transition system: no property is
 # assumed, and liveness lines play no part. `init`, `next` and `constraint` stay.
 SYSTEM_DROPPED = frozenset({"bad", "fair", "justice"})
-NEXT = "__next"  # Suffix of a primed (step-1) variable: s_5 -> s_5__next.
-_PONO_STEP_VARIABLE = re.compile(r"(state|input)(\d+)@([01])")
 
 
 @dataclass
@@ -286,7 +320,7 @@ class TransitionSystem:
 
     @property
     def bad_ids(self) -> list[int]:
-        return [line.id for line in self.lines if line.op == "bad"]
+        return _bad_ids(self.lines)
 
 
 def _conjunction(declarations: list[str], assertions: list[str], what: str) -> z3.BoolRef:
@@ -295,15 +329,7 @@ def _conjunction(declarations: list[str], assertions: list[str], what: str) -> z
     except z3.Z3Exception as exc:
         raise ValueError(f"cannot read Pono's {what}: {exc}") from exc
     formula = z3.And(*formulas) if len(formulas) != 1 else formulas[0]
-    pairs = []
-    for constant in free_constants(formula):
-        match = _PONO_STEP_VARIABLE.fullmatch(str(constant))
-        if match is None:
-            raise ValueError(f"Pono's {what} uses {constant}, which is not a state or input "
-                             "at step 0 or 1")
-        name = f"{match[1][0]}_{match[2]}" + (NEXT if match[3] == "1" else "")
-        pairs.append((constant, z3.Const(name, constant.sort())))
-    return z3.substitute(formula, *pairs) if pairs else formula
+    return _rename_variables(formula, _PONO_STEP_VARIABLE, f"Pono's {what}", "step 0 or 1")
 
 
 def read_transition_system(pono: str, path: Path, timeout: float = 300.0) -> TransitionSystem:
@@ -316,12 +342,7 @@ def read_transition_system(pono: str, path: Path, timeout: float = 300.0) -> Tra
     formula, at both steps).
     """
     start = perf_counter()
-    text = path.read_text()
-    lines = scan(text)
-    misread = sorted({line.op for line in lines} & MISREAD_BY_PONO)
-    if misread:
-        raise ValueError(f"{path}: uses {', '.join(misread)}, which Pono misreads "
-                         "(it rotates by the operand's line ID, not its value)")
+    text, lines = _load(path)
     first = max((line.id for line in lines), default=0) + 1
     placeholder = [f"{first} sort bitvec 1", f"{first + 1} zero {first}", f"{first + 2} bad {first + 1}"]
     with tempfile.TemporaryDirectory() as directory:
