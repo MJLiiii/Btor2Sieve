@@ -19,6 +19,7 @@ and the next model is still analyzed.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -35,7 +36,33 @@ from .reporting import STATUSES
 from .validation import InductionValidator, Scope, Validator, property_scopes
 
 
-METHODS = ("implied", "induction")
+@dataclass(frozen=True)
+class Method:
+    """Everything that differs between the extraction methods, in one place."""
+    name: str
+    scope: str                       # the one scope kind the method analyzes
+    label: str                       # shown in the command-line summary
+    per_property: bool               # one scope per bad directive; --property and --reuse apply
+    frontend_role: str
+    workflows: tuple[str, str]       # recorded implied_workflow: (uncapped, matched budgets)
+    vocabularies: tuple[str, str]    # recorded implied_vocabulary: (uncapped, matched budgets)
+
+
+METHODS = {
+    "implied": Method(
+        "implied", "property", "Implied", True,
+        "Pono parses every model and supplies each property P",
+        ("property-word-level-v1", "property-word-level-budgeted-v1"),
+        ("every bit-vector and array subterm of Pono's property formula",
+         "bit-vector and array subterms of Pono's property formula, budgeted selection")),
+    "induction": Method(
+        "induction", "model", "Induction", False,
+        "Pono parses every model and supplies I and A, and A and T and A'",
+        ("model-induction-v1", "model-induction-budgeted-v1"),
+        ("current-state subterms of Pono's initial and transition formulas",
+         "current-state subterms of Pono's initial and transition formulas, budgeted selection")),
+}
+LIVENESS_WARNING = "Safety analysis only: fair/justice nodes are recorded, not assumed."
 SCOPE_DESCRIPTIONS = {
     "property": "P = not selected bad; no environment or reachability assumptions",
     "model": ("Induction over the model: initiation (I and A and not C) and consecution "
@@ -51,34 +78,20 @@ def budget_policy(options: GenerationOptions) -> str:
     return "method-defaults"  # Budgets were given but are not enforced.
 
 
-def _configuration(options: GenerationOptions, reuse: bool, property_id: int | None,
-                   max_reuse: int, method: str = "implied") -> dict:
+def _configuration(options: GenerationOptions, method: Method, reuse: bool,
+                   property_id: int | None, max_reuse: int) -> dict:
     matched = options.matched_budgets
-    if method == "induction":
-        return {
-            **{name: getattr(options, name) if matched else None for name in BUDGET_NAMES},
-            "timeout_ms": options.timeout_ms, "method": "induction", "matched_budgets": matched,
-            "scopes": ["model"], "reuse": False, "property_id": None, "max_reuse": None,
-            "budget_policy": budget_policy(options),
-            "constraint_families": list(FAMILIES),
-            "implied_workflow": "model-induction-budgeted-v1" if matched else "model-induction-v1",
-            "implied_families": list(FAMILIES),
-            "implied_vocabulary": (
-                "current-state subterms of Pono's initial and transition formulas"
-                + (", budgeted selection" if matched else "")),
-        }
     return {
         # Unenforced budgets are recorded as null.
         **{name: getattr(options, name) if matched else None for name in BUDGET_NAMES},
-        "timeout_ms": options.timeout_ms, "method": "implied", "matched_budgets": matched,
-        "scopes": ["property"], "reuse": reuse, "property_id": property_id, "max_reuse": max_reuse,
+        "timeout_ms": options.timeout_ms, "method": method.name, "matched_budgets": matched,
+        "scopes": [method.scope], "reuse": reuse, "property_id": property_id,
+        "max_reuse": max_reuse if method.per_property else None,
         "budget_policy": budget_policy(options),
         "constraint_families": list(FAMILIES),
-        "implied_workflow": "property-word-level-budgeted-v1" if matched else "property-word-level-v1",
+        "implied_workflow": method.workflows[matched],
         "implied_families": list(FAMILIES),
-        "implied_vocabulary": (
-            "bit-vector and array subterms of Pono's property formula, budgeted selection" if matched else
-            "every bit-vector and array subterm of Pono's property formula"),
+        "implied_vocabulary": method.vocabularies[matched],
     }
 
 
@@ -90,8 +103,9 @@ def analyze(paths: list[Path], output: Path, options: GenerationOptions, reuse: 
         raise ValueError("provide at least one BTOR2 file")
     if method not in METHODS:
         raise ValueError(f"unknown method: {method}")
-    if method == "induction" and (reuse or property_id is not None):
-        raise ValueError("the induction method checks the model, not properties: "
+    spec = METHODS[method]
+    if not spec.per_property and (reuse or property_id is not None):
+        raise ValueError(f"the {method} method checks the model, not properties: "
                          "--reuse and --property do not apply")
     if max_reuse <= 0:
         raise ValueError("max_reuse must be positive")
@@ -107,11 +121,8 @@ def analyze(paths: list[Path], output: Path, options: GenerationOptions, reuse: 
         "tool": {"name": "Btor2Sieve", "version": __version__, "python": platform.python_version(),
                  "z3": z3.get_version_string(), "platform": platform.platform()},
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "configuration": _configuration(options, reuse, property_id, max_reuse, method),
-        "frontend": {"name": "pono", "pono": identity,
-                     "role": ("Pono parses every model and supplies I and A, and A and T and A'"
-                              if method == "induction" else
-                              "Pono parses every model and supplies each property P")},
+        "configuration": _configuration(options, spec, reuse, property_id, max_reuse),
+        "frontend": {"name": "pono", "pono": identity, "role": spec.frontend_role},
         "models": [], "summaries": [], "records": [], "errors": [],
         "scope_definitions": SCOPE_DESCRIPTIONS,
         "trust_boundary": "Pono's BTOR2 frontend and the SMT solver; replayable obligations are not proof certificates",
@@ -121,12 +132,12 @@ def analyze(paths: list[Path], output: Path, options: GenerationOptions, reuse: 
         model_id = f"m{index:04d}"
         partial = {"models": [], "summaries": [], "records": []}
         try:
-            if method == "induction":
-                _analyze_model_induction(path, model_id, output, options, partial, identity["path"],
-                                         pono_timeout)
-            else:
+            if spec.per_property:
                 _analyze_model(path, model_id, output, options, reuse, property_id, max_reuse, partial,
                                identity["path"], pono_timeout)
+            else:
+                _analyze_model_induction(path, model_id, output, options, partial, identity["path"],
+                                         pono_timeout)
         except (OSError, ValueError, z3.Z3Exception) as exc:
             # Roll back the whole model so counts never mix complete and partial work.
             report["errors"].append({"model": str(path), "error": str(exc),
@@ -152,54 +163,56 @@ class _Evidence:
         (self.output / filename).write_bytes(data)
         return {"obligation": filename, "sha256": hashlib.sha256(data).hexdigest()}
 
-    def check(self, validator: Validator, scope: Scope, candidate: Candidate,
-              reuse_from: str | None = None) -> dict:
-        """Validate one candidate, save its obligation, and record the result."""
-        result = validator.check(candidate.expr)
+    def _record(self, scope: str, property_id: int | None, candidate: Candidate, result) -> dict:
+        """Number a new record and fill the fields both methods share."""
         self.count += 1
-        record_id = f"{self.model_id}-{self.count:05d}"
-        row = {
-            "id": record_id, "model_id": self.model_id, "model": str(self.path),
-            "scope": scope.name, "property_id": scope.property_id,
+        return {
+            "id": f"{self.model_id}-{self.count:05d}", "model_id": self.model_id, "model": str(self.path),
+            "scope": scope, "property_id": property_id,
             "family": candidate.family, "origin": candidate.origin,
             "source_nodes": list(candidate.source_nodes), "expression": candidate.expr.sexpr(),
             "status": result.status, "solver_result": result.solver_result,
             "hypothesis_result": result.hypothesis_result,
             "validation_seconds": result.duration_seconds, "counterexample": result.counterexample,
+        }
+
+    def check(self, validator: Validator, scope: Scope, candidate: Candidate,
+              reuse_from: str | None = None) -> dict:
+        """Validate one candidate, save its obligation, and record the result."""
+        result = validator.check(candidate.expr)
+        row = self._record(scope.name, scope.property_id, candidate, result)
+        row.update({
             "reason": result.reason,
-            **self.write(f"obligations/{record_id}.smt2", result.smt2),
+            **self.write(f"obligations/{row['id']}.smt2", result.smt2),
             "reuse_from": reuse_from,
             "syntactically_same_as_hypothesis": z3.eq(z3.simplify(candidate.expr),
                                                       z3.simplify(scope.hypothesis)),
-        }
+        })
         self.records.append(row)
         return row
 
     def check_induction(self, validator: InductionValidator, candidate: Candidate) -> dict:
         """Check one model-derived candidate; save both obligations and record the result."""
         result = validator.check(candidate.expr)
-        self.count += 1
-        record_id = f"{self.model_id}-{self.count:05d}"
+        row = self._record("model", None, candidate, result)
         obligations = [{"kind": query.kind, "solver_result": query.solver_result,
-                        **self.write(f"obligations/{record_id}-{query.kind}.smt2", query.smt2)}
+                        **self.write(f"obligations/{row['id']}-{query.kind}.smt2", query.smt2)}
                        for query in result.queries]
-        row = {
-            "id": record_id, "model_id": self.model_id, "model": str(self.path),
-            "scope": "model", "property_id": None,
-            "family": candidate.family, "origin": candidate.origin,
-            "source_nodes": list(candidate.source_nodes), "expression": candidate.expr.sexpr(),
-            "status": result.status, "solver_result": result.solver_result,
-            "hypothesis_result": result.hypothesis_result,
-            "validation_seconds": result.duration_seconds, "counterexample": result.counterexample,
+        row.update({
             "failed_query": result.failed, "reason": result.reason,
             # The report links the consecution file; replay checks every entry of `obligations`.
             "obligation": obligations[-1]["obligation"], "sha256": obligations[-1]["sha256"],
             "obligations": obligations,
             "reuse_from": None,
             "syntactically_same_as_hypothesis": False,
-        }
+        })
         self.records.append(row)
         return row
+
+
+def _check_family(candidate: Candidate) -> None:
+    if candidate.family not in FAMILIES:
+        raise ValueError(f"unsupported constraint family: {candidate.family}")
 
 
 def _model_entry(path: Path, model_id: str, model: PonoModel, options: GenerationOptions) -> dict:
@@ -207,7 +220,7 @@ def _model_entry(path: Path, model_id: str, model: PonoModel, options: Generatio
     if not model.bad_ids:
         entry["warnings"].append("No bad-state properties: no property scopes were analyzed.")
     if entry["features"]["liveness_nodes"]:
-        entry["warnings"].append("Safety analysis only: fair/justice nodes are recorded, not assumed.")
+        entry["warnings"].append(LIVENESS_WARNING)
     if options.matched_budgets:
         coverage = ("Candidate, source-term, width, and discovery-query budgets apply. Completion "
                     "means the configured bounded search finished; it does not claim full cone coverage.")
@@ -232,7 +245,7 @@ def _analyze_model_induction(path: Path, model_id: str, output: Path, options: G
     system = read_transition_system(pono, path, timeout=pono_timeout)
     entry = _entry_base(path, model_id, system.lines, system.seconds)
     if entry["features"]["liveness_nodes"]:
-        entry["warnings"].append("Safety analysis only: fair/justice nodes are recorded, not assumed.")
+        entry["warnings"].append(LIVENESS_WARNING)
     entry["warnings"].append(
         "Model-derived candidates: an accepted C holds in every reachable state of the model "
         "under its environment constraints (1-induction). True invariants that are not "
@@ -253,8 +266,7 @@ def _analyze_model_induction(path: Path, model_id: str, output: Path, options: G
     extraction_seconds = perf_counter() - start
     rows = []
     for candidate in discovery.candidates:
-        if candidate.family not in FAMILIES:
-            raise ValueError(f"unsupported constraint family: {candidate.family}")
+        _check_family(candidate)
         rows.append(evidence.check_induction(validator, candidate))
     scope = Scope("model", system.init, None)
     report["summaries"].append(_scope_summary(model_id, path, scope, entry, rows, validator,
@@ -317,8 +329,7 @@ def _analyze_model(path: Path, model_id: str, output: Path, options: GenerationO
         rows = []
         accepted[scope.name] = []
         for candidate in discovery.candidates:
-            if candidate.family not in FAMILIES:
-                raise ValueError(f"unsupported constraint family: {candidate.family}")
+            _check_family(candidate)
             row = evidence.check(validator, scope, candidate)
             rows.append(row)
             if row["status"] == "accepted":
@@ -332,6 +343,9 @@ def _analyze_model(path: Path, model_id: str, output: Path, options: GenerationO
         return
     # Cross-property reuse: re-check facts accepted for one property against
     # each other property, from scratch, under that property's own hypothesis.
+    # It stays inline: as a separate function it would change when Python
+    # frees the candidates, and with it Z3's term numbering (see
+    # validation._timed_check) and the exact obligation text.
     for target in scopes:
         attempts, seen = 0, set()
         for source in scopes:
