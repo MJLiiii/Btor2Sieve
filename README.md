@@ -102,7 +102,7 @@ This follows the property-implied word-level direction in [C14](docs/C14.pdf),
 page 1, adapting the motivation of *Speeding up Model Checking by Exploiting
 Explicit and Hidden Verification Constraints*. It is not a literal reproduction
 of that paper's Boolean algorithm, and it does not perform the paper's circuit
-rewriting or claim model-checking speedups.
+rewriting or claim model-checking speedups without measured evidence.
 
 ### Read the results correctly
 
@@ -187,6 +187,9 @@ Results go to `verify.json` and `verify.csv`. Generated BTOR2 files are kept
 only with `--keep-files`, after an inconsistency, or after a Pono error. The
 model files must be unchanged since extraction (SHA-256 is checked). Pono's
 exit code is not a verdict (it is 0 for `sat`), so its printed verdict is read.
+Pono engine errors produce exit code 1 and explicit error details; timeout and
+unknown outcomes remain separately counted. In Python, `verify.run` accepts
+`baseline_first=False` to reverse the execution order for repeated timing studies.
 
 ## Evaluate a benchmark collection
 
@@ -195,6 +198,8 @@ python scripts/evaluate.py --limit 5 --out results/implied-5
 python scripts/evaluate.py --benchmarks benchmarks/hwmcc/2025/bv \
   --filter '*example_156*' --out results/implied-selected
 python scripts/evaluate.py --benchmarks /path/to/extracted/models --out results/my-evaluation
+python scripts/evaluate.py --methods induction --out results/model-induction
+python scripts/evaluate.py --methods implied induction --out results/both-methods
 ```
 
 The script recursively selects **every `.btor2` file** under `--benchmarks`
@@ -203,6 +208,12 @@ There is no fixed corpus list or automatic download; see
 [benchmark setup](benchmarks/README.md). Organize collections as
 `benchmarks/<source>/<year>/<track>/`, keeping upstream family folders and
 filenames (for example `benchmarks/hwmcc/2025/bv/` and `.../arrays/`).
+
+The default method is `implied`; `--methods induction` evaluates model-derived
+1-inductive candidates. Selecting both runs them sequentially with separate
+`implied-constraints/` and `induction-constraints/` outputs. Scopes are automatic;
+reuse applies only to property extraction. Both induction obligations are replayed.
+A failure in one method does not suppress the other method's results.
 
 Each benchmark is extracted in its own Python process, then replayed with Z3
 and cvc5 (install the `crosscheck` extra or pass `--skip-cvc5`). Defaults:
@@ -258,6 +269,12 @@ HWMCC collection can take hours; for a quick extraction-only run, pass selected
 files to `btor2sieve batch`.
 
 ## Code tour
+
+The [C14 study protocol](research/c14-study.json) freezes input hashes, both
+extraction methods and repeated Pono comparisons. After installing dependencies,
+run `python scripts/run_c14_study.py --out results/c14-study` into a new directory.
+See [evaluation and evidence](docs/RESULTS.md) for the historical results,
+current protocol, and interpretation limits.
 
 Follow one model through the package:
 
@@ -320,7 +337,8 @@ print(result.status)  # accepted: P implies counter <= 9.
 To add a new proposal rule, extend `_templates` or `_semantic_facts` in
 `implied.py`, with focused tests in `tests/test_implied.py`. The validator must never assume a
 proposed or previously accepted formula. See [METHODS.md](docs/METHODS.md) for
-the soundness boundaries. Inductive/Houdini inference, passing constraints into
+the soundness boundaries. Individual 1-inductive inference is implemented;
+mutually inductive/Houdini inference, passing constraints into
 Pono's engines directly (rather than as BTOR2 constraints), proof-certificate
 production, and large-suite speedup evaluation remain research extensions.
 

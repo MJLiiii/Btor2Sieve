@@ -534,3 +534,129 @@ def test_subprocess_failure_is_recorded(tmp_path, monkeypatch, failure):
     else:
         assert run["replay"]["z3"]["returncode"] == 1
         assert (model / "replay-z3.stderr.txt").read_text() == "synthetic replay failure"
+
+
+INDUCTIVE_MODEL = """1 sort bitvec 1
+2 sort bitvec 4
+3 zero 2
+4 state 2 x
+5 init 2 4 3
+6 next 2 4 4
+7 eq 1 4 3
+8 bad -7
+"""
+
+
+@pytest.mark.parametrize("methods", [("induction",), ("implied", "induction")])
+def test_induction_methods_preserve_evidence_and_replay_after_relocation(tmp_path, methods):
+    corpus = tmp_path / "models"
+    corpus.mkdir()
+    for name in ("a", "b"):
+        (corpus / f"{name}.btor2").write_text(INDUCTIVE_MODEL)
+    output = tmp_path / "evaluation"
+    completed = evaluate(corpus, output, "--jobs", "2", "--methods", *methods)
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+    evaluation = json.loads((output / "evaluation.json").read_text())
+    assert list(evaluation["runs"]) == list(methods)
+    status = json.loads((output / "run-status.json").read_text())
+    assert status["methods"] == dict.fromkeys(methods, "completed")
+    with (output / "comparison.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert {row["method"] for row in rows} == set(methods)
+    relocated = tmp_path / "relocated"
+    output.rename(relocated)
+    for method in methods:
+        directory = relocated / f"{method}-constraints"
+        report = json.loads((directory / "results.json").read_text())
+        run = evaluation["runs"][method]
+        assert run["method"] == method
+        scope = "model" if method == "induction" else "property"
+        assert report["configuration"]["scopes"] == [scope]
+        assert run["effective_settings"]["scopes"] == [scope]
+        assert run["effective_settings"]["reuse"] is (method == "implied")
+        assert run["search"]["kind"] == ("model-induction" if method == "induction" else "property-word-level")
+        assert run["search"]["coverage"] == ("finite-model-terms" if method == "induction" else "finite-cone")
+        receipts = json.loads((directory / "run-status.json").read_text())["models"]
+        assert all(("--reuse" in receipt["command"]) is (method == "implied") for receipt in receipts)
+        assert all(receipt["resources"]["exceeded"] is None for receipt in receipts)
+        evidence = [scope for model in report["models"] for scope in model["scopes"]]
+        for record in report["records"]:
+            evidence.append(record)
+            if method == "induction":
+                assert {item["kind"] for item in record["obligations"]} == {"initiation", "consecution"}
+                evidence.extend(record["obligations"])
+        for item in evidence:
+            artifact = directory / item["obligation"]
+            assert artifact.resolve().is_relative_to(directory.resolve())
+            assert hashlib.sha256(artifact.read_bytes()).hexdigest() == item["sha256"]
+        assert {record["model_id"] for record in report["records"]} == {"m0000", "m0001"}
+        replay = subprocess.run([sys.executable, "-m", "btor2sieve", "replay", str(directory),
+                                 "--accepted-only"], capture_output=True, text=True, timeout=30)
+        assert replay.returncode == 0, replay.stderr + replay.stdout
+        checks = json.loads(replay.stdout)
+        assert len({check["id"] for check in checks["checks"]}) == checks["checked"]
+        if method == "induction":
+            accepted = sum(record["status"] == "accepted" for record in report["records"])
+            assert accepted > 0
+            assert checks["checked"] == 2 * accepted + 4
+            assert Counter(check["kind"] for check in checks["checks"]) == {
+                "initiation": accepted, "consecution": accepted, "hypothesis": 4}
+
+
+@pytest.mark.parametrize("failed_method", ["implied", "induction"])
+def test_method_extraction_failure_does_not_prevent_other_method(tmp_path, monkeypatch, failed_method):
+    script = load_evaluate(monkeypatch)
+    (tmp_path / "one.btor2").write_text(INDUCTIVE_MODEL)
+    out = tmp_path / "evaluation"
+    monkeypatch.setattr(sys, "argv", ["evaluate.py", "--benchmarks", str(tmp_path), "--out", str(out),
+                                    "--methods", "implied", "induction", "--skip-cvc5", *MATCHED,
+                                    "--memory-limit-mib", "512"])
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+    real_popen = subprocess.Popen
+
+    def fail_method(command, **kwargs):
+        if command[3] == "batch" and command[command.index("--method") + 1] == failed_method:
+            command = [sys.executable, "-c", "raise SystemExit(2)"]
+        return real_popen(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", fail_method)
+    assert script.main() == 1
+    evaluation = json.loads((out / "evaluation.json").read_text())
+    other = "induction" if failed_method == "implied" else "implied"
+    assert evaluation["runs"][failed_method]["status"] == "failed"
+    assert evaluation["runs"][other]["status"] == "completed"
+    assert evaluation["runs"][other]["replay"]["z3"]["checked"] > 0
+
+
+@pytest.mark.parametrize("methods, scopes", [(("induction",), "model"),
+                                              (("implied", "induction"), "property,model")])
+def test_method_specific_explicit_scopes(tmp_path, methods, scopes):
+    (tmp_path / "one.btor2").write_text(INDUCTIVE_MODEL)
+    completed = run_evaluation(tmp_path, tmp_path / "out", "--methods", *methods, "--scopes", scopes)
+    assert completed.returncode == 0, completed.stderr + completed.stdout
+
+
+def test_method_runner_exception_preserves_failure_and_continues(tmp_path, monkeypatch):
+    script = load_evaluate(monkeypatch)
+    import parallel_evaluate
+
+    (tmp_path / "one.btor2").write_text(INDUCTIVE_MODEL)
+    out = tmp_path / "evaluation"
+    monkeypatch.setattr(sys, "argv", ["evaluate.py", "--benchmarks", str(tmp_path), "--out", str(out),
+                                    "--methods", "induction", "implied", "--skip-cvc5", *MATCHED,
+                                    "--memory-limit-mib", "512"])
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+    original = parallel_evaluate.run_parallel
+
+    def run(args, files, directory, method="implied"):
+        if method == "induction":
+            raise RuntimeError("synthetic aggregation failure")
+        return original(args, files, directory, method=method)
+
+    monkeypatch.setattr(parallel_evaluate, "run_parallel", run)
+    assert script.main() == 1
+    evaluation = json.loads((out / "evaluation.json").read_text())
+    assert evaluation["runs"]["induction"]["errors"] == [{"error": "synthetic aggregation failure"}]
+    assert evaluation["runs"]["implied"]["status"] == "completed"
+    assert json.loads((out / "run-status.json").read_text())["methods"] == {
+        "induction": "failed", "implied": "completed"}

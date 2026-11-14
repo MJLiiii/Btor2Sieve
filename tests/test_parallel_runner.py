@@ -61,7 +61,7 @@ def alive(pid):
 
 # --- Resource limits ---------------------------------------------------------------
 
-def run_with_worker(tmp_path, monkeypatch, behavior, **limits):
+def run_with_worker(tmp_path, monkeypatch, behavior, method="implied", **limits):
     module = runner()
     model = tmp_path / "one.btor2"
     model.write_text(MODEL)
@@ -78,19 +78,20 @@ def run_with_worker(tmp_path, monkeypatch, behavior, **limits):
         return real_popen(command, **kwargs)
 
     monkeypatch.setattr(module.subprocess, "Popen", launch)
-    out = tmp_path / "evaluation/implied-constraints"
+    out = tmp_path / f"evaluation/{method}-constraints"
     begin = time.monotonic()
-    result = module.run_parallel(options(**limits), [str(model)], out)
+    result = module.run_parallel(options(**limits), [str(model)], out, method=method)
     return result, out, launched, [int(pid) for pid in pids.read_text().split()], time.monotonic() - begin
 
 
+@pytest.mark.parametrize("method", ["implied", "induction"])
 @pytest.mark.parametrize("behavior, limits, outcome", [
     ("memory", {"memory_limit_mib": 64}, "memory-limit"),
     ("cpu", {"cpu_limit_s": 1}, "cpu-limit"),
     ("wall", {"wall_limit_s": 1}, "wall-limit"),
 ])
-def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkeypatch, behavior, limits, outcome):
-    (run, rows, failed), out, launched, pids, seconds = run_with_worker(tmp_path, monkeypatch, behavior, **limits)
+def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkeypatch, behavior, limits, outcome, method):
+    (run, rows, failed), out, launched, pids, seconds = run_with_worker(tmp_path, monkeypatch, behavior, method=method, **limits)
     assert seconds < 20
     assert failed and run["status"] == "failed"
     assert run["outcomes"] == {outcome: 1}
@@ -295,3 +296,49 @@ parallel_evaluate._Aggregate.add = stop
     assert completed.returncode == (1 if failure == "replay-failure" else 130)
     assert json.loads((output / "run-status.json").read_text())["status"] == expected
     assert json.loads((output / "implied-constraints/run-status.json").read_text())["status"] == expected
+
+
+@pytest.mark.parametrize("method, scope", [("implied", "property"), ("induction", "model")])
+def test_command_selects_method_scope_and_reuse(tmp_path, method, scope):
+    module = runner()
+    command = module._command(options(scopes="property,model"), "one.btor2", tmp_path, method)
+    assert command[command.index("--method") + 1] == method
+    assert command[command.index("--scopes") + 1] == scope
+    assert ("--reuse" in command) is (method == "implied")
+    assert ("--max-reuse" in command) is (method == "implied")
+    assert "--unlimited" in command
+
+
+@pytest.mark.parametrize("failed_backend", [None, "z3", "cvc5"])
+def test_induction_replays_both_backends_independently(tmp_path, monkeypatch, failed_backend):
+    module = runner()
+    model = tmp_path / "one.btor2"
+    model.write_text("1 sort bitvec 1\n2 zero 1\n3 state 1 flag\n4 init 1 3 2\n5 next 1 3 3\n6 bad 3\n")
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+    original = module.subprocess.Popen
+    launched = []
+
+    def launch(command, **kwargs):
+        launched.append(command)
+        if command[3] == "replay" and command[command.index("--backend") + 1] == failed_backend:
+            command = [sys.executable, "-c", "raise SystemExit(1)"]
+        return original(command, **kwargs)
+
+    monkeypatch.setattr(module.subprocess, "Popen", launch)
+    out = tmp_path / "induction-constraints"
+    run, rows, failed = module.run_parallel(options(skip_cvc5=False), [str(model)], out, method="induction")
+    assert failed is (failed_backend is not None)
+    assert run["method"] == "induction"
+    assert run["workflow"] == "model-induction-v1"
+    assert rows[0]["scope"] == "model"
+    assert [command[command.index("--backend") + 1] for command in launched if command[3] == "replay"] == ["z3", "cvc5"]
+    for backend in ("z3", "cvc5"):
+        result = run["replay"][backend]
+        if backend == failed_backend:
+            assert result["returncode"] == 1
+            continue
+        assert result["returncode"] == 0
+        replay = json.loads((out / f"replay-{backend}.json").read_text())
+        kinds = {check["kind"] for check in replay["checks"]}
+        assert kinds == {"initiation", "consecution", "hypothesis"}
+        assert result["checked"] == 2 * run["counts"]["accepted"] + 2

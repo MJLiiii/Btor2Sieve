@@ -109,6 +109,11 @@ def test_local_cav18_single_matches_multi():
         pytest.skip("CAV'18 models not set up locally; see benchmarks/README.md")
     for path in multi:
         source = _ops(path.read_text(), "bad")
+        # The frozen study keeps the original multi-property designs only.
+        # Exercise splitting directly; pre-generated duplicate inputs are optional.
+        generated = split_properties.split(path.read_text(), str(path))
+        assert [_ops(text, "bad")[0].id for text in generated] == [bad.id for bad in source], path
         folder = CAV18 / "single" / path.parent.name / path.stem
-        splits = sorted(folder.glob("*.btor2"))
-        assert [_ops(split.read_text(), "bad")[0].id for split in splits] == [bad.id for bad in source], path
+        if folder.exists():
+            splits = sorted(folder.glob("*.btor2"))
+            assert [_ops(split.read_text(), "bad")[0].id for split in splits] == [bad.id for bad in source], path

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Evaluate implied-constraint extraction on local BTOR2 models."""
+"""Evaluate implied and induction constraint extraction on local BTOR2 models."""
 
 from __future__ import annotations
 
 import argparse
+from copy import copy
 import csv
 from fnmatch import fnmatchcase
 import json
@@ -14,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MODE = "implied"
 OUTPUT_DIRECTORY = "implied-constraints"
+METHOD_SCOPES = {"implied": "property", "induction": "model"}
 MAX_AUTO_JOBS = 16
 MATCHED_DEFAULTS = {"max_candidates": 80, "max_terms": 12, "max_width": 64, "max_queries": 96}
 SEARCH_FIELDS = ["kind", "term_count", "predicate_count", "total_candidates", "discovery_queries",
@@ -44,9 +46,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", type=Path, required=True, help="new evaluation directory")
     parser.add_argument("--benchmarks", type=Path, default=ROOT / "benchmarks",
                         help="recursively scan this directory for .btor2 files (default: benchmarks)")
-    parser.add_argument("--methods", nargs="+", choices=(MODE,), default=[MODE],
-                        help="extraction method (default and only choice: implied)")
-    parser.add_argument("--scopes", default="property", help="property scope (the only supported scope)")
+    parser.add_argument("--methods", nargs="+", choices=tuple(METHOD_SCOPES), default=[MODE],
+                        help="extraction methods, run sequentially (default: implied)")
+    parser.add_argument("--scopes", default=None, help="comma-separated scopes: property for implied, model for induction (default: automatic)")
     parser.add_argument("--filter", default="*", help="shell-style glob on paths relative to --benchmarks; * matches / too")
     parser.add_argument("--limit", type=int, help="maximum number of models after filtering and sorting")
     parser.add_argument("--timeout-ms", type=int, default=1000)
@@ -87,9 +89,13 @@ def _check_arguments(parser: argparse.ArgumentParser, args) -> None:
             parser.error(f"--{flag.replace('_', '-')} must be positive")
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit must be positive")
-    if set(args.scopes.split(",")) != {"property"}:
-        parser.error("implied extraction requires --scopes property")
     args.methods = list(dict.fromkeys(args.methods))
+    scopes = {METHOD_SCOPES[method] for method in args.methods}
+    if args.scopes is not None and set(args.scopes.split(",")) != scopes:
+        required = ",".join(dict.fromkeys(METHOD_SCOPES[method] for method in args.methods))
+        parser.error(f"selected extraction methods require --scopes {required}")
+    if args.scopes is None:
+        args.scopes = ",".join(dict.fromkeys(METHOD_SCOPES[method] for method in args.methods))
 
 
 def _select_files(parser: argparse.ArgumentParser, args) -> list[str]:
@@ -169,23 +175,25 @@ def _save(destination: Path, evaluation: dict, comparison: list[dict]) -> None:
         writer.writerows(comparison)
 
 
-def _save_status(destination: Path, status: str, jobs: int) -> None:
+def _save_status(destination: Path, status: str, jobs: int, methods=None) -> None:
     """Top-level run-status.json; the extraction directory has its own detailed one."""
-    (destination / "run-status.json").write_text(json.dumps({
-        "status": status, "mode": MODE, "jobs": jobs,
-        "method_status": f"{OUTPUT_DIRECTORY}/run-status.json",
-    }, indent=2) + "\n")
+    methods = methods or {MODE: status}
+    payload = {"status": status, "jobs": jobs, "methods": methods,
+               "method_statuses": {method: f"{method}-constraints/run-status.json" for method in methods}}
+    if list(methods) == [MODE]:
+        payload.update(mode=MODE, method_status=f"{OUTPUT_DIRECTORY}/run-status.json")
+    (destination / "run-status.json").write_text(json.dumps(payload, indent=2) + "\n")
 
 
 def _print_run(run: dict) -> None:
     outcomes = ", ".join(f"{count} {name}" for name, count in sorted(run["outcomes"].items()))
-    print(f"{MODE}: {run['candidates']} candidates, {dict(run['counts'])}, {run['status']} "
+    print(f"{run['method']}: {run['candidates']} candidates, {dict(run['counts'])}, {run['status']} "
           f"({outcomes})", flush=True)
     search = run["search"]
     completion = "complete" if search["complete"] and search["validation_complete"] else "partial"
     coverage = (f"{completion} budgeted search" if search["coverage"] == "budgeted"
                 else f"{completion} finite template coverage")
-    print(f"implied search: {search['term_count']} native terms, "
+    print(f"{run['method']} search: {search['term_count']} native terms, "
           f"{search['total_candidates']} proposals, "
           f"{search['discovery_queries']} discovery queries, "
           f"{search['discovery_unknown']} discovery unknown, "
@@ -211,35 +219,41 @@ def main() -> int:
     print(f"Evaluating {len(files)} selected BTOR2 files under {args.benchmarks} with {args.jobs} "
           f"worker{'s' if args.jobs > 1 else ''}; limits per benchmark: "
           f"{args.memory_limit_mib} MiB memory, {args.cpu_limit_s} s CPU, {args.wall_limit_s} s wall", flush=True)
-    out = destination / OUTPUT_DIRECTORY
-    _save_status(destination, "running", args.jobs)
-    try:
-        run, rows, failed = run_parallel(args, files, out)
-    except (KeyboardInterrupt, Exception) as exc:
-        interrupted = isinstance(exc, KeyboardInterrupt)
-        state = "interrupted" if interrupted else "failed"
-        evaluation["runs"][MODE] = {
-            "status": state, "method": MODE, "output_directory": OUTPUT_DIRECTORY,
-            "jobs": args.jobs, "errors": [{"error": str(exc) or "Evaluation interrupted"}],
-        }
+    statuses = {method: "queued" for method in args.methods}
+    any_failed = False
+    for method in args.methods:
+        out = destination / f"{method}-constraints"
+        method_args = copy(args)
+        method_args.scopes = METHOD_SCOPES[method]
+        statuses[method] = "running"
+        _save_status(destination, "running", args.jobs, statuses)
+        try:
+            run, rows, failed = run_parallel(method_args, files, out, method=method)
+        except (KeyboardInterrupt, Exception) as exc:
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            state = "interrupted" if interrupted else "failed"
+            evaluation["runs"][method] = {
+                "status": state, "method": method, "output_directory": out.name,
+                "jobs": args.jobs, "errors": [{"error": str(exc) or "Evaluation interrupted"}],
+            }
+            statuses[method] = state
+            _save(destination, evaluation, comparison)
+            print(f"{method}: {state}; per-model reports preserved in {out / 'models'}", flush=True)
+            if interrupted:
+                _save_status(destination, state, args.jobs, statuses)
+                return 130
+            any_failed = True
+            continue
+        run["effective_settings"] = _effective_settings(method_args, run.pop("extraction_configuration", {}))
+        evaluation["runs"][method] = run
+        comparison.extend(rows)
+        statuses[method] = run["status"]
+        any_failed |= failed
         _save(destination, evaluation, comparison)
-        _save_status(destination, state, args.jobs)
-        print(f"{MODE}: {state}; per-model reports preserved in {out / 'models'}", flush=True)
-        if interrupted:
-            return 130
-        raise
-
-    run["effective_settings"] = _effective_settings(args, run.pop("extraction_configuration", {}))
-    evaluation["runs"][MODE] = run
-    comparison.extend(rows)
-    _save(destination, evaluation, comparison)
-    _print_run(run)
-    (destination / "run-status.json").write_text(json.dumps({
-        "status": "failed" if failed else "completed", "jobs": args.jobs,
-        "methods": {MODE: run["status"]},
-    }, indent=2) + "\n")
+        _print_run(run)
+    _save_status(destination, "failed" if any_failed else "completed", args.jobs, statuses)
     print(f"Evaluation: {destination / 'evaluation.json'}")
-    return 1 if failed else 0
+    return 1 if any_failed else 0
 
 
 if __name__ == "__main__":

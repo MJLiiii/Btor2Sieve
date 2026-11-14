@@ -39,6 +39,7 @@ from btor2sieve.reporting import CONSTRAINT_FIELDS, FAMILY_FIELDS, SUMMARY_FIELD
 ROOT = Path(__file__).resolve().parents[1]
 MODE = "implied"
 OUTPUT_DIRECTORY = "implied-constraints"
+METHOD_SCOPES = {"implied": "property", "induction": "model"}
 LIMIT_STATUSES = ("memory-limit", "cpu-limit", "wall-limit")
 FINISHED = {"completed", "failed", *LIMIT_STATUSES}
 POLL_SECONDS = 0.1
@@ -53,11 +54,13 @@ def _save_status(path, status):
     temporary.replace(path)
 
 
-def _command(args, path, directory):
+def _command(args, path, directory, method=MODE):
     """The `btor2sieve batch` command line for one model."""
     command = [sys.executable, "-m", "btor2sieve", "batch", path, "--out", str(directory),
-               "--method", "implied", "--scopes", args.scopes,
-               "--timeout-ms", str(args.timeout_ms), "--reuse", "--max-reuse", "30"]
+               "--method", method, "--scopes", METHOD_SCOPES[method],
+               "--timeout-ms", str(args.timeout_ms)]
+    if method == "implied":
+        command.extend(["--reuse", "--max-reuse", "30"])
     if args.budget_policy == "unlimited":
         command.append("--unlimited")
     else:
@@ -191,8 +194,9 @@ def _remap(value, model_id, prefix):
 class _Aggregate:
     """Spool large collections to disk and retain only small evaluation rows."""
 
-    def __init__(self, out, jobs, limits):
+    def __init__(self, out, jobs, limits, method=MODE):
         self.out, self.limits = out, limits
+        self.method, self.output_directory = method, f"{method}-constraints"
         self.header = {"schema_version": 1, "configuration": {}, "scope_definitions": {}}
         self.parts = {key: (out / f".{key}.json.part").open("w")
                       for key in ("models", "summaries", "records", "errors")}
@@ -204,8 +208,8 @@ class _Aggregate:
             self.csv_streams.append(stream)
             self.writers[name] = csv.DictWriter(stream, fields, extrasaction="ignore")
             self.writers[name].writeheader()
-        self.run = {"method": MODE,
-                    "output_directory": OUTPUT_DIRECTORY, "jobs": jobs, "returncode": 0,
+        self.run = {"method": self.method,
+                    "output_directory": self.output_directory, "jobs": jobs, "returncode": 0,
                     "errors": [], "replay": {}, "models": 0, "scopes": 0, "candidates": 0,
                     "counts": Counter(), "reuse": Counter(), "families": {}, "analysis_seconds": 0,
                     "extraction_seconds": 0, "validation_seconds": 0, "worker_seconds": 0,
@@ -238,8 +242,8 @@ class _Aggregate:
         # Listed with errors so replaying the aggregate still reports missing evidence.
         self.append("errors", entry)
         self.run["resource_limits"].append(entry)
-        self.rows.append({"mode": MODE, "method": MODE, "workflow": None,
-                          "output_directory": OUTPUT_DIRECTORY, "model": receipt["path"]})
+        self.rows.append({"mode": self.method, "method": self.method, "workflow": None,
+                          "output_directory": self.output_directory, "model": receipt["path"]})
 
     def add(self, receipt):
         directory = self.out / "models" / receipt["id"]
@@ -299,8 +303,8 @@ class _Aggregate:
                 self.run[key] += summary[key]
             search = summary.get("search", {})
             self.searches.append(search)
-            self.rows.append({"mode": MODE, "method": MODE,
-                "workflow": self.run.get("workflow"), "output_directory": OUTPUT_DIRECTORY,
+            self.rows.append({"mode": self.method, "method": self.method,
+                "workflow": self.run.get("workflow"), "output_directory": self.output_directory,
                 **{key: summary.get(key) for key in SUMMARY_FIELDS},
                 **{f"search_{key}": value for key, value in search.items()}})
         del report
@@ -354,12 +358,13 @@ class _Aggregate:
         self.run["duration_seconds"] = self.run["parallel_wall_seconds"] = wall_seconds
         complete = sum(bool(s.get("complete")) for s in self.searches)
         validated = sum(bool(s.get("validation_complete")) for s in self.searches)
-        self.run["search"] = {"kind": "property-word-level",
+        self.run["search"] = {"kind": (self.searches[0].get("kind") if self.searches else
+                                      "model-induction" if self.method == "induction" else "property-word-level"),
             **{key: sum(search.get(key, 0) for search in self.searches) for key in SEARCH_COUNTS},
             "complete_scopes": complete, "incomplete_scopes": len(self.searches) - complete,
             "complete": bool(self.searches) and complete == len(self.searches),
             "validation_complete": bool(self.searches) and validated == len(self.searches),
-            "coverage": "budgeted" if self.header["configuration"].get("matched_budgets") else "finite-cone",
+            "coverage": "budgeted" if self.header["configuration"].get("matched_budgets") else ("finite-model-terms" if self.method == "induction" else "finite-cone"),
             "budget_exhausted": dict(Counter(limit for search in self.searches
                                              for limit in search.get("budget_exhausted", [])))}
         self.run["returncode"] |= int(not (
@@ -424,25 +429,27 @@ def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
-def run_parallel(args, files, out):
+def run_parallel(args, files, out, method=MODE):
     """Run one fresh extraction and independent replays per file, then aggregate.
 
     Returns (run summary, comparison rows, failed). SIGTERM is treated like Ctrl+C.
     """
     previous = signal.signal(signal.SIGTERM, _interrupt)
     try:
-        return _run_parallel(args, files, out)
+        return _run_parallel(args, files, out, method)
     finally:
         signal.signal(signal.SIGTERM, previous)
 
 
-def _run_parallel(args, files, out):
+def _run_parallel(args, files, out, method=MODE):
+    if method not in METHOD_SCOPES:
+        raise ValueError(f"unknown extraction method: {method}")
     started = perf_counter()
     (out / "models").mkdir(parents=True)
     backends = ("z3",) if args.skip_cvc5 else ("z3", "cvc5")
     limits = {"memory_limit_mib": args.memory_limit_mib, "cpu_limit_s": args.cpu_limit_s,
               "wall_limit_s": args.wall_limit_s}
-    status = {"status": "running", "jobs": args.jobs, "limits": limits, "total": len(files), "completed": 0,
+    status = {"status": "running", "method": method, "jobs": args.jobs, "limits": limits, "total": len(files), "completed": 0,
               "started_utc": datetime.now(timezone.utc).isoformat(), "models": [
                   {"id": f"m{index:04d}", "path": path, "status": "queued", "replay": {}}
                   for index, path in enumerate(files)]}
@@ -480,7 +487,7 @@ def _run_parallel(args, files, out):
         directory = out / "models" / receipt["id"]
         logs = [out / "models" / f'{receipt["id"]}.extract.{kind}.txt' for kind in ("stdout", "stderr")]
         try:
-            command = _command(args, receipt["path"], directory)
+            command = _command(args, receipt["path"], directory, method)
             update(receipt, command=command)
             code = execute(command, *logs, receipt, "extracting", limited=True)
             if stopping.is_set():
@@ -524,7 +531,7 @@ def _run_parallel(args, files, out):
             futures.append(pool.submit(worker, receipt))
         for future in as_completed(futures):
             receipt = future.result()
-            print(f"{MODE}: {status['completed']}/{len(files)} {receipt['status']} {receipt['path']}", flush=True)
+            print(f"{method}: {status['completed']}/{len(files)} {receipt['status']} {receipt['path']}", flush=True)
     except BaseException:
         interrupted = True
         stopping.set()
@@ -566,7 +573,7 @@ def _run_parallel(args, files, out):
         raise KeyboardInterrupt
     status["status"] = "aggregating"
     _save_status(out / "run-status.json", status)
-    aggregation = _Aggregate(out, args.jobs, limits)
+    aggregation = _Aggregate(out, args.jobs, limits, method)
     try:
         for receipt in status["models"]:
             aggregation.add(receipt)

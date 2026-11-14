@@ -4,6 +4,7 @@ Tests that read real models need Pono on PATH (inside nix-shell). Runner and
 dump-parsing edge cases use a fake Pono script.
 """
 
+import json
 from pathlib import Path
 import sys
 
@@ -13,7 +14,7 @@ import z3
 from btor2sieve.cli import main
 from btor2sieve.implied import GenerationOptions
 from btor2sieve.pipeline import analyze
-from btor2sieve.pono import (Btor2Writer, EmitError, check_readable, features, free_constants, read_model,
+from btor2sieve.pono import (Btor2Writer, EmitError, PonoResult, check_readable, features, free_constants, read_model,
                              run_pono, scan, symbols, without)
 from btor2sieve.reporting import write_report
 import btor2sieve.verify as verify
@@ -285,6 +286,65 @@ def test_verify_flags_verdicts_changed_by_the_constraints(tmp_path):
     assert (tmp_path / "verify" / row["constrained_file"]).is_file()
 
 
+@pytest.mark.parametrize("failed_kind", ["baseline", "constrained", "both"])
+def test_verify_engine_errors_fail_and_preserve_diagnostics(tmp_path, monkeypatch, failed_kind):
+    report = _report(tmp_path)
+
+    def engine_result(pono, path, engine, bound, timeout):
+        failed = failed_kind == "both" or path.stem.endswith(failed_kind)
+        return PonoResult(
+            "error" if failed else "unsat", 0.01, -11 if failed else 0,
+            "Pono crashed with signal 11" if failed else None)
+
+    monkeypatch.setattr(verify, "run_pono", engine_result)
+    result, code = verify.run(report, tmp_path / "verify")
+    count = 2 if failed_kind == "both" else 1
+    assert code == 1 and result["summary"]["errors"] == count
+    assert len(result["errors"]) == count
+    for error in result["errors"]:
+        assert error["engine"] == "ic3ia" and error["property_id"] == 11
+        assert error["error"] == "Pono crashed with signal 11"
+        assert error["kind"] in {"baseline", "constrained"}
+    (row,) = result["runs"]
+    assert row["consistent"]  # An engine failure is not a contradictory safety verdict.
+    assert sum(result["summary"][f"{kind}_error"] for kind in ("baseline", "constrained")) == count
+    assert (tmp_path / "verify" / row["baseline_file"]).is_file()
+    assert (tmp_path / "verify" / row["constrained_file"]).is_file()
+    saved = json.loads((tmp_path / "verify" / "verify.json").read_text())
+    assert saved["errors"] == result["errors"]
+    assert f"{count} errors" in verify.format_summary(result, tmp_path / "verify")
+
+
+@pytest.mark.parametrize("verdict", ["timeout", "unknown"])
+def test_verify_inconclusive_engines_are_outcomes_not_errors(tmp_path, monkeypatch, verdict):
+    report = _report(tmp_path)
+    monkeypatch.setattr(verify, "run_pono", lambda *args: PonoResult(verdict, 0.01))
+    result, code = verify.run(report, tmp_path / "verify")
+    assert code == 0 and result["errors"] == [] and result["summary"]["errors"] == 0
+    assert result["summary"]["baseline_solved"] == result["summary"]["constrained_solved"] == 0
+    assert result["summary"][f"baseline_{verdict}"] == result["summary"][f"constrained_{verdict}"] == 1
+
+
+@pytest.mark.parametrize("baseline_first", [True, False])
+def test_verify_records_and_respects_run_order(tmp_path, monkeypatch, baseline_first):
+    report = _report(tmp_path)
+    calls = []
+
+    def engine_result(pono, path, engine, bound, timeout):
+        calls.append((engine, "baseline" if path.stem.endswith("baseline") else "constrained"))
+        return PonoResult("unsat", 0.01)
+
+    monkeypatch.setattr(verify, "run_pono", engine_result)
+    result, code = verify.run(report, tmp_path / "verify", engines=["ic3ia", "ind"],
+                              baseline_first=baseline_first)
+    order = ["baseline", "constrained"] if baseline_first else ["constrained", "baseline"]
+    assert code == 0
+    assert calls == [(engine, kind) for engine in ("ic3ia", "ind") for kind in order]
+    assert result["configuration"]["baseline_first"] is baseline_first
+    assert result["configuration"]["run_order"] == order
+    assert all(row["baseline"] == row["constrained"] == "unsat" for row in result["runs"])
+
+
 def test_verify_rejects_a_changed_model(tmp_path):
     report = _report(tmp_path)
     (tmp_path / "counter.btor2").write_text(COUNTER.replace("constd 2 10", "constd 2 11"))
@@ -293,8 +353,15 @@ def test_verify_rejects_a_changed_model(tmp_path):
     assert "SHA-256 mismatch" in result["errors"][0]["error"]
 
 
-def test_real_pono_gives_matching_verdicts_on_the_examples(tmp_path):
+def test_real_pono_gives_matching_verdicts_and_reports_engine_errors(tmp_path):
     write_report(analyze(EXAMPLES, tmp_path / "run", GenerationOptions()), tmp_path / "run")
     result, code = verify.run(tmp_path / "run", tmp_path / "verify", timeout=30)
-    assert code == 0, result["summary"]
+    assert result["summary"]["inconsistent"] == 0
     assert result["summary"]["constrained_solved"] == result["summary"]["baseline_solved"] > 0
+    engine_errors = [(row, kind) for row in result["runs"] for kind in ("baseline", "constrained")
+                     if row[kind] == "error"]
+    # Some Pono builds cannot check equality over constant arrays with ic3ia.
+    # Those errors must be retained and fail the command, rather than pass silently.
+    assert result["summary"]["errors"] == len(result["errors"]) == len(engine_errors)
+    assert code == (1 if engine_errors else 0)
+    assert all(error["error"] for error in result["errors"])

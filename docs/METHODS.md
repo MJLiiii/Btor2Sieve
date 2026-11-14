@@ -296,6 +296,19 @@ To write C into BTOR2, its recorded expression is parsed back into Z3 over `s_<I
 
 The measurement is the change in wall time, which includes Pono's parsing, and in the number of solved properties. It does not show a speedup by itself, and a single run is not a robust timing estimate. Pono's `-k` bound applies to every engine, so the default bound is 1000 rather than Pono's default of 10.
 
+The C14 study driver selects properties before extraction and repeats both variants
+with alternating order. Timing ratios require matching definite verdicts across
+all repetitions. Timeouts, unknowns, emission exclusions and Pono errors remain
+explicit; engine errors make `verify` fail instead of appearing as successful
+command completion. The Python verifier's `baseline_first` option records the
+execution order. Extraction and replay cost is separate from Pono wall time.
+
+`scripts/evaluate.py --methods implied induction` evaluates both proof contracts
+sequentially in separate directories. Induction uses model scopes and no reuse;
+its initiation and consecution evidence survives aggregation and independent
+replay. Comparing their accepted counts does not compare equivalent propositions
+or prove that one method is stronger.
+
 ## Cross-property reuse
 
 An accepted candidate from property j is merely a proposal for property k. Reuse repeats `P_k and not C` in the target validator. Rejected reuse is retained. Reuse counts and timings are separate records and do not inflate ordinary candidate counts. A per-target reuse limit prevents an unbounded quadratic property comparison.
