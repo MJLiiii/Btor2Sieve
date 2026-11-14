@@ -69,26 +69,28 @@ class _Outcome:
     result: str            # sat, unsat or unknown
     seconds: float
     reason: str | None     # the solver's explanation when the result is unknown
-    solver: z3.Solver      # still holds the query, for _smt2 and the model
+    solver: z3.Solver      # retained for counterexample models
+    smt2: str             # original assertions, serialized before solver preprocessing
 
 
 def _timed_check(assertions: tuple[z3.BoolRef, ...] | list[z3.BoolRef], timeout_ms: int,
                  rlimit: int, ctx: z3.Context | None, negated: z3.BoolRef | None = None) -> _Outcome:
     """Check ``assertions`` (and ``not negated``) in a fresh solver.
 
-    Z3 recycles the IDs of freed terms, and those IDs show up in the
-    printed SMT-LIB (``let`` names) and steer later solver searches. So the
-    order in which terms are built, models read, queries printed and solvers
-    freed is part of what makes a report byte-for-byte reproducible. For that
-    reason ``not negated`` is built only after the solver exists, and the
-    SMT-LIB text is left to the caller, which prints it when it always has.
+    Serialize before check(): Z3 preprocessing can replace assertions with
+    internal operators such as bvsdiv_i/bvsrem_i, especially after UNKNOWN.
+    Such post-check dumps are not portable SMT-LIB and may no longer be the
+    original obligation. Keep the original query, including division by zero
+    semantics, rather than trying to rename internal operators afterward.
     """
     solver = _solver(timeout_ms, rlimit, ctx)
     solver.add(*assertions, *(() if negated is None else (z3.Not(negated),)))
+    smt2 = _smt2(solver)
     start = perf_counter()
     result = str(solver.check())
     seconds = perf_counter() - start
-    return _Outcome(result, seconds, solver.reason_unknown() if result == "unknown" else None, solver)
+    return _Outcome(result, seconds, solver.reason_unknown() if result == "unknown" else None,
+                    solver, smt2)
 
 
 def _witness(model: z3.ModelRef) -> dict[str, str]:
@@ -110,7 +112,7 @@ class Validator:
         self.hypothesis_result = outcome.result
         self.hypothesis_seconds = outcome.seconds
         self.hypothesis_reason = outcome.reason
-        self.hypothesis_smt2 = _smt2(outcome.solver)
+        self.hypothesis_smt2 = outcome.smt2
 
     def check(self, candidate: z3.BoolRef) -> ValidationResult:
         if not z3.is_bool(candidate):
@@ -128,10 +130,10 @@ class Validator:
                 reason = "implication unsat; hypothesis satisfiability unknown: " + str(self.hypothesis_reason)
         witness: dict[str, str] = {}
         if outcome.result == "sat":
-            model = outcome.solver.model()  # Read before printing the query (see _timed_check).
+            model = outcome.solver.model()
             witness = _witness(model)
         return ValidationResult(status, outcome.result, self.hypothesis_result, outcome.seconds,
-                                _smt2(outcome.solver), witness, reason)
+                                outcome.smt2, witness, reason)
 
 
 @dataclass
@@ -181,11 +183,11 @@ class InductionValidator:
     def _hypothesis(self, formula: z3.BoolRef) -> dict:
         outcome = _timed_check([formula], self.timeout_ms, self.rlimit, self.init.ctx)
         return {"result": outcome.result, "seconds": outcome.seconds, "reason": outcome.reason,
-                "smt2": _smt2(outcome.solver)}
+                "smt2": outcome.smt2}
 
     def _query(self, kind: str, *assertions: z3.BoolRef) -> tuple[Query, z3.Solver]:
         outcome = _timed_check(assertions, self.timeout_ms, self.rlimit, self.init.ctx)
-        return Query(kind, outcome.result, outcome.seconds, _smt2(outcome.solver)), outcome.solver
+        return Query(kind, outcome.result, outcome.seconds, outcome.smt2), outcome.solver
 
     def check(self, candidate: z3.BoolRef) -> InductionResult:
         if not z3.is_bool(candidate):

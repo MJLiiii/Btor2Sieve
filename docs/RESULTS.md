@@ -5,6 +5,49 @@ model-derived 1-induction, separate SMT validation, and exported obligations.
 Current experiments must identify their source commit and configuration; older
 measurements must not be attributed to the current implementation.
 
+## Completed bounded study: run febf12dc
+
+Run `febf12dc-f887-4d14-afaa-10750cd2350a` measured commit `3f36c37` with the
+frozen protocol below. It reached every stage and wrote all reports, but returned
+exit code 1 because induction and some verification checks were inconclusive or
+errored. This is a partial scientific result, not a successful all-checks pass.
+
+- Property extraction completed all 237 inputs and 413 property scopes: 20,297
+  proposals, 1,730 accepted ordinary constraints, and 470 accepted reuse checks.
+  Both solvers matched all 2,613 replay checks. Completion is within the finite
+  budgets: 179 scopes exhausted candidate limits and 76 exhausted query limits.
+- Induction completed conclusively on 140 models, retained partial reports for
+  18, and hit the CPU limit on 79. The 158 retained reports contain 1,245 accepted,
+  10,661 rejected and 276 unknown candidates. These counts include partial models.
+- All 2,490 initiation/consecution obligations for accepted invariants replayed
+  successfully in both solvers. Full independent evidence also requires the
+  hypotheses: cvc5 timed out on one hypothesis needed by 17 accepted invariants.
+  Therefore 1,228 accepted invariants have complete two-solver evidence in this
+  run; the remaining 17 retain Z3 evidence but incomplete cvc5 confirmation.
+- Replay nonmatches are not SAT-versus-UNSAT contradictions. They include
+  originally unknown hypotheses later resolved or still timed out, and two
+  nonstandard SMT-LIB exports rejected by cvc5. Those two models had no accepted
+  candidates. Their rejected/unknown consecution files can also contain the
+  nonstandard operators and must not be presented as portable replay evidence.
+- Verification measured all 22 selected properties with both engines and four
+  repetitions. Both variants solved the same 30 of 44 property/engine pairs in
+  every repetition, with no within-trial or cross-trial verdict conflicts.
+  `ic3ia` errored on two constant-array example properties; the other unresolved
+  pairs timed out. There was no solved-count improvement, and timing effects
+  were mixed. No end-to-end speedup is established.
+
+The project artifact folder
+`c14/studies/febf12dc-f887-4d14-afaa-10750cd2350a/` contains the reviewed
+`c14-assessment.md`, detailed `c14-results.md`, per-model results, receipts,
+representative obligations, exact protocol, inputs, and provenance.
+
+After this run, a separate repair preserves original SMT assertions before
+solver preprocessing. This prevents internal division/remainder operators from
+leaking into new exports after UNKNOWN, while retaining division-by-zero
+semantics. Regression tests cover both proof methods and cvc5 parsing. The repair
+does not retroactively alter the frozen run, resolve its timeouts, or establish
+new benchmark results.
+
 ## Historical native evaluation: November 11
 
 An existing native property-implied evaluation attempted 413 files: 373 completed
@@ -41,7 +84,7 @@ Its methods, corpus and commands differ from the current workflow.
 
 ## Frozen current study
 
-[research/c14-study.json](../research/c14-study.json) specifies the next study
+[research/c14-study.json](../research/c14-study.json) specifies the completed study
 before looking at its results: all 225 tracked HWMCC models, eight CAV18
 multi-property models and four hand-written examples. Split duplicates are not
 included. Each input has a SHA-256 and explicit property IDs. This is a selected

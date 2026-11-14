@@ -152,6 +152,9 @@ def write_report(output, config, evaluation, verification, metrics, examples):
         lines.append(f"| {method} | {run.get('outcomes', {}).get('completed', 0)} | {run.get('candidates', 0)} | "
                      + " | ".join(str(c.get(k, 0)) for k in ("accepted", "rejected", "unknown", "vacuous"))
                      + f" | {len(run.get('resource_limits', []))} |")
+    lines += ["", "Candidate counts include saved partial-model reports as well as completed models; "
+              "resource-limited models contribute no candidate records."]
+    for method, run in evaluation["runs"].items():
         lines += ["", f"**{method} replay:** `{json.dumps(run.get('replay', {}))}`", ""]
     lines += ["See [per-model/property results](extraction/comparison.csv), "
               "[family acceptance rates](family-metrics.csv), and "

@@ -278,6 +278,14 @@ The validator first asks whether H is satisfiable. It then creates a fresh solve
 
 All query artifacts are self-contained SMT-LIB2 with explicit logic. JSON stores source hashes, exact hypotheses, candidate expressions, source node IDs, solver/version/configuration, status, timing, and artifact hashes. Replay checks hashes and solves both implications and hypotheses in fresh solver instances. A separate CLI invocation gives process separation; optional cvc5 gives solver diversity. `--accepted-only` still replays hypotheses so non-vacuity evidence is included. A failed, empty, or mismatched replay exits nonzero.
 
+Query text is now captured before `check()`: after an interrupted query, Z3 can
+expose preprocessed internal division/remainder operators that another solver
+cannot parse. Saving the original assertions preserves the intended SMT-LIB
+division-by-zero semantics. The frozen C14 baseline predates this repair; its
+known nonportable queries are identified in the results rather than rewritten.
+Replay's legacy `mismatched` counter includes inconclusive/error outcomes as well
+as disagreements; inspect individual checks before inferring a contradiction.
+
 The trusted computing base is Pono's BTOR2 frontend and the SMT backend. Cross-solver agreement reduces solver-specific risk but does not validate the frontend. SMT obligations are not proof certificates checked by a small proof kernel. Source provenance and frontend semantic tests address a different part of this trust boundary.
 
 ## Pono reads the property
