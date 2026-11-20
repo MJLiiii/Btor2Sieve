@@ -1,5 +1,38 @@
 # C14 study protocol
 
+## Full public benchmark timing
+
+The full-suite follow-up pairs baseline Pono with Pono plus accepted property
+consequences for **every bad directive in all 413 public input files** from
+the November 11 extraction. This includes 583 property occurrences and both
+CAV18 encodings. The report also shows the results after removing the 178
+single-property copies already present in multi-property designs.
+
+The driver checks the historical extraction report and benchmark bytes against
+the input manifest. It uses accepted ordinary and cross-property reuse records,
+subject to the verifier's hypothesis-duplicate and BTOR2 translation checks.
+When extraction reached the CPU limit, the corresponding property still receives
+both timed calls with zero added constraints. Those cases and the properties
+with successfully injected constraints have separate totals.
+
+Each property runs under IC3IA and induction with a 10-second limit per call,
+bound 1000, and four paired repetitions. The baseline runs first in repetitions
+one and four. Up to four model workers use separate physical cores, with both
+variants of a pair on the same core. Solver timing excludes historical extraction
+and verification-file preparation. The raw trial rows retain solver outcomes.
+The report gives consistently solved counts, the paired geometric mean speedup
+on jointly solved cases, and a penalized full-suite timing ratio charging each
+unsolved call twice the timeout. Ratios above one favor the constrained variant.
+
+Run from the repository root in the project environment:
+
+```sh
+python -m scripts.run_full_suite --benchmarks /path/to/benchmarks \
+    --history /path/to/results/full-2026-11-11 --out /path/to/new-results
+```
+
+## November 14 pilot
+
 `c14-study.json` is the frozen input/configuration manifest used by
 `scripts/run_c14_study.py`. Input hashes are checked before any output is created.
 
