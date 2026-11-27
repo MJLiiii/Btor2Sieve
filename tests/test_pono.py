@@ -14,7 +14,7 @@ from btor2sieve.cli import main
 from btor2sieve.implied import GenerationOptions
 from btor2sieve.pipeline import analyze
 from btor2sieve.pono import (Btor2Writer, EmitError, check_readable, features, free_constants, read_model,
-                             run_pono, scan, symbols, without)
+                             read_transition_system, run_pono, scan, symbols, without)
 from btor2sieve.reporting import write_report
 import btor2sieve.verify as verify
 
@@ -195,13 +195,66 @@ def test_pono_reads_written_formulas_back_unchanged(tmp_path, formula):
     assert _equivalent(prop.hypothesis, formula)
 
 
-def test_models_with_rotates_are_refused_because_pono_misreads_them(tmp_path):
-    # BTOR2 rotates x by the value of k. This Pono build rotates by k's line ID
-    # instead, so P below would silently become "rotate_left(x, 3) == x".
-    path = _write(tmp_path, "1 sort bitvec 8\n2 state 1 x\n3 input 1 k\n4 rol 1 2 3\n"
-                            "5 sort bitvec 1\n6 eq 5 4 2\n7 bad 6\n")
-    with pytest.raises(ValueError, match="rol, which Pono misreads"):
-        read_model("pono", path)
+@pytest.mark.parametrize("op, rotate", [("rol", z3.RotateLeft), ("ror", z3.RotateRight)])
+def test_pono_reads_constant_and_variable_rotates(tmp_path, op, rotate):
+    path = _write(tmp_path, f"""1 sort bitvec 1
+2 sort bitvec 6
+3 input 2 x
+4 input 2 amount
+5 constd 2 9
+6 input 2 result
+7 {op} 2 3 4
+8 {op} 2 3 5
+9 eq 1 7 6
+10 eq 1 8 6
+11 bad -9
+12 bad -10
+13 state 2 saved
+14 next 2 13 7
+""")
+    x, amount, result = z3.BitVecs("i_3 i_4 i_6", 6)
+    variable, constant = read_model("pono", path).properties
+    assert _equivalent(variable.hypothesis, result == rotate(x, amount))
+    assert _equivalent(constant.hypothesis, result == rotate(x, 9))
+    system = read_transition_system("pono", path)
+    assert _equivalent(system.step, z3.BitVec("s_13__next", 6) == rotate(x, amount))
+
+
+def test_pono_reads_usubo_as_unsigned_borrow(tmp_path):
+    path = _write(tmp_path, "1 sort bitvec 1\n2 sort bitvec 6\n3 input 2 x\n4 input 2 y\n"
+                            "5 usubo 1 3 4\n6 bad -5\n")
+    (prop,) = read_model("pono", path).properties
+    x, y = z3.BitVecs("i_3 i_4", 6)
+    assert _equivalent(prop.hypothesis, z3.ULT(x, y))
+
+
+def test_pono_checks_only_the_operators_in_the_model(tmp_path):
+    path = _write(tmp_path, "1 sort bitvec 1\n2 sort bitvec 4\n3 input 2 x\n4 input 2 y\n"
+                            "5 usubo 1 3 4\n6 bad -5\n")
+    fake = _fake_pono(tmp_path, """
+from pathlib import Path
+if ' usubo ' in Path(name).read_text():
+    print('(declare-fun input3@0 () (_ BitVec 4))')
+    print('(declare-fun input4@0 () (_ BitVec 4))')
+    print('(push 1)')
+    print('(assert (not (bvult input3@0 input4@0)))')
+""")
+    (prop,) = read_model(fake, path).properties
+    assert _equivalent(prop.hypothesis, z3.ULT(*z3.BitVecs("i_3 i_4", 4)))
+
+
+@pytest.mark.parametrize("op, sort", [("rol", 2), ("ror", 2), ("usubo", 1)])
+@pytest.mark.parametrize("output, error", [
+    (DUMP, "Pono misreads BTOR2"),
+    ("print('sat')\n", "could not verify Pono's BTOR2"),
+])
+def test_pono_refuses_operators_without_confirmed_semantics(tmp_path, op, sort, output, error):
+    path = _write(tmp_path, "1 sort bitvec 1\n2 sort bitvec 6\n3 input 2 x\n4 input 2 y\n"
+                            f"5 {op} {sort} 3 4\n")
+    fake = _fake_pono(tmp_path, output)
+    for read in (read_model, read_transition_system):
+        with pytest.raises(ValueError, match=f"{error} {op}"):
+            read(fake, path)
 
 
 def test_unknown_symbols_and_operators_are_reported():
@@ -295,6 +348,13 @@ def test_verify_rejects_a_changed_model(tmp_path):
 
 def test_real_pono_gives_matching_verdicts_on_the_examples(tmp_path):
     write_report(analyze(EXAMPLES, tmp_path / "run", GenerationOptions()), tmp_path / "run")
-    result, code = verify.run(tmp_path / "run", tmp_path / "verify", timeout=30)
+    engines = ["ic3ia", "ind"]
+    result, code = verify.run(tmp_path / "run", tmp_path / "verify", engines=engines, timeout=30)
     assert code == 0, result["summary"]
     assert result["summary"]["constrained_solved"] == result["summary"]["baseline_solved"] > 0
+    array_verdicts = {
+        (row["property_id"], row["engine"]): (row["baseline"], row["constrained"])
+        for row in result["runs"]
+        if Path(row["model"]).name == "array.btor2" and row["property_id"] in {17, 20}
+    }
+    assert array_verdicts == {(prop, engine): ("sat", "sat") for prop in (17, 20) for engine in engines}

@@ -37,10 +37,10 @@ python -m pip install -e .
 
 Extraction needs the [Pono](https://github.com/stanford-centaur/pono) model
 checker on `PATH`, because Pono reads each property (see
-[How Pono is used](#how-pono-is-used)). `shell.nix` provides a pinned prebuilt
-binary (x86-64 Linux); elsewhere, install Pono yourself. Btor2Sieve has no
-BTOR2 parser of its own. No native compiler, account, API key, or network
-connection is needed.
+[How Pono is used](#how-pono-is-used)). On x86-64 Linux, `shell.nix` installs
+the standalone engine from [Pono's SV-COMP 2027 distribution](https://doi.org/10.5281/zenodo.24318466)
+(commit `20b3aec0`). On other platforms, install Pono built from that revision.
+After installation, extraction runs locally and uses Pono as its BTOR2 parser.
 
 ## Quick start
 
@@ -163,10 +163,10 @@ that formula is P. Candidates C are built from P's subterms, and Z3 proves
 in reports; it never interprets an expression. Each report records the Pono
 binary's path and SHA-256.
 
-**Known Pono limitation:** this Pono build misreads `rol` and `ror` (it rotates
-by the second operand's line ID instead of its value), so models that use them
-are refused with an error rather than analyzed under the wrong meaning. None of
-the bundled or HWMCC'25 sample models use them.
+The pinned engine supports BTOR2 rotations (`rol`, `ror`) and unsigned
+subtraction overflow (`usubo`). Earlier builds misencoded these operations.
+When a model uses one of them, Btor2Sieve checks the selected executable's
+encoding before extraction, including when you pass a custom `--pono`.
 
 `btor2sieve verify` measures what the accepted constraints do for Pono's
 model checking (C14 outcome 4):

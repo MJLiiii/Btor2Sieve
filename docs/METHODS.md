@@ -32,7 +32,7 @@ Pono is the only BTOR2 frontend, following C14 step 3 ("use the Pono parser"): s
 
 Pono's variables are renamed to `s_<ID>` (states) and `i_<ID>` (inputs) after their BTOR2 line IDs. Fairness and justice lines are counted and disclosed but never given to Pono as assumptions. No liveness result is produced.
 
-**Known Pono limitation.** The pinned HWMCC'25 Pono build misreads `rol` and `ror`: it rotates by the second operand's line ID instead of its value (a variable rotate amount becomes a fixed rotate). Models with `rol` or `ror` lines are therefore refused with an error rather than analyzed under the wrong meaning, and the BTOR2 writer expresses rotates with shifts. `tests/test_pono.py` demonstrates the problem. No bundled example or sampled benchmark uses these operators.
+The pinned SV-COMP 2027 engine rotates by the value of the second operand modulo the word width and encodes unsigned subtraction overflow as an unsigned borrow. The HWMCC'25 engine misencoded all three operators. When a model contains `rol`, `ror`, or `usubo`, the frontend checks the selected Pono executable's encoding of that operator against Z3 before reading the model. The BTOR2 writer uses shifts for rotations to keep its output compatible with older readers.
 
 ## Exact property hypothesis
 
@@ -286,7 +286,7 @@ The validator's hypothesis P comes from Pono, an external model checker with its
 
 Candidate discovery and validation both use Pono's P, and candidates are built from P's subterms, so every expression's meaning comes from Pono. Before the earlier builtin parser was removed, Pono's P and the builtin parser's P were checked to be logically equivalent for every property of the examples and of a 42-model, 216-property benchmark sample.
 
-Every model is read by Pono even when it has no `bad` line, so a file Pono cannot parse is always an error. Each report records `frontend` with the Pono binary's path and SHA-256 (because `pono --version` prints only a build number). `shell.nix` pins the official prebuilt HWMCC'25 Pono binary. `scripts/split_properties.py` and `scripts/convert_legacy_btor2.py` also have Pono read every file they write.
+For inputs with safety properties, Pono reads the property-only copy described above. For inputs without a `bad` line, it checks the original file. Each report records the Pono executable's path, SHA-256 and version output. On x86-64 Linux, `shell.nix` pins the standalone engine from [Pono's SV-COMP 2027 distribution](https://doi.org/10.5281/zenodo.24318466) at commit `20b3aec0`. The conversion and property-splitting scripts use the same frontend checks.
 
 ## Verification experiment
 

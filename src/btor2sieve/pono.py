@@ -46,10 +46,30 @@ VERDICTS = ("sat", "unsat", "unknown")
 # Lines left out before Pono reads a property: only the property itself is
 # assumed, and liveness lines play no part.
 PROPERTY_DROPPED = frozenset({"init", "constraint", "fair", "justice"})
-# Operations Pono misreads, so models using them are refused. The hwmcc25
-# binary encodes `rol`/`ror` as a fixed rotate by the second operand's line
-# ID instead of by its value (tests/test_pono.py demonstrates this).
-MISREAD_BY_PONO = frozenset({"rol", "ror"})
+_PROBED_OPS = frozenset({"rol", "ror", "usubo"})
+# Older Pono builds rotate by the second operand's line ID. Use a non-power-of-two
+# width and a literal whose value and ID differ even modulo that width.
+_ROTATE_PROBE = """1 sort bitvec 1
+2 sort bitvec 5
+3 input 2 x
+4 input 2 amount
+5 input 2 variable_result
+6 input 2 constant_result
+7 constd 2 8
+8 {op} 2 3 4
+9 {op} 2 3 7
+10 eq 1 8 5
+11 eq 1 9 6
+12 and 1 10 11
+13 bad -12
+"""
+_USUBO_PROBE = """1 sort bitvec 1
+2 sort bitvec 4
+3 input 2 x
+4 input 2 y
+5 usubo 1 3 4
+6 bad -5
+"""
 _PONO_VARIABLE = re.compile(r"(state|input)(\d+)@0")
 _PONO_STEP_VARIABLE = re.compile(r"(state|input)(\d+)@([01])")
 VARIABLE = re.compile(r"([si])_(\d+)")
@@ -129,14 +149,16 @@ def _bad_ids(lines: list[Line]) -> list[int]:
     return [line.id for line in lines if line.op == "bad"]
 
 
-def _load(path: Path) -> tuple[str, list[Line]]:
-    """Read and scan a model file, refusing operations Pono misreads."""
+def _load(pono: str, path: Path, timeout: float) -> tuple[str, list[Line]]:
+    """Read and scan a model file, probing operators older Pono builds misread."""
     text = path.read_text()
     lines = scan(text)
-    misread = sorted({line.op for line in lines} & MISREAD_BY_PONO)
-    if misread:
-        raise ValueError(f"{path}: uses {', '.join(misread)}, which Pono misreads "
-                         "(it rotates by the operand's line ID, not its value)")
+    operators = {line.op for line in lines} & _PROBED_OPS
+    if operators:
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe.btor2"
+            for op in sorted(operators):
+                _check_operator(pono, path, probe, op, timeout)
     return text, lines
 
 
@@ -257,11 +279,40 @@ def _property(pono: str, path: Path, index: int, property_id: int, timeout: floa
     return z3.Not(_rename_variables(bad, _PONO_VARIABLE, f"Pono's property {property_id}", "step 0"))
 
 
+def _check_operator(pono: str, path: Path, probe: Path, op: str, timeout: float) -> None:
+    """Check the executable's actual SMT dump against BTOR2 semantics."""
+    if op == "usubo":
+        probe.write_text(_USUBO_PROBE)
+        property_id = 6
+        x, y = z3.BitVecs("i_3 i_4", 4)
+        expected = z3.ULT(x, y)
+        meaning = "unsigned subtraction borrow"
+    else:
+        probe.write_text(_ROTATE_PROBE.format(op=op))
+        property_id = 13
+        x, amount, variable_result, constant_result = z3.BitVecs("i_3 i_4 i_5 i_6", 5)
+        rotate = z3.RotateLeft if op == "rol" else z3.RotateRight
+        expected = z3.And(variable_result == rotate(x, amount), constant_result == rotate(x, 8))
+        meaning = "rotation by the operand value"
+    try:
+        actual = _property(pono, probe, 0, property_id, timeout)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path}: could not verify Pono's BTOR2 {op} semantics: {exc}") from exc
+    solver = z3.Solver()
+    solver.set(timeout=1000)
+    solver.add(actual != expected)
+    result = solver.check()
+    if result == z3.sat:
+        raise ValueError(f"{path}: Pono misreads BTOR2 {op}: expected {meaning}")
+    if result != z3.unsat:
+        raise ValueError(f"{path}: could not verify Pono's BTOR2 {op} semantics: {solver.reason_unknown()}")
+
+
 def read_model(pono: str, path: Path, *, property_ids: list[int] | None = None,
                timeout: float = 300.0) -> PonoModel:
     """Have Pono read every selected property of a model file."""
     start = perf_counter()
-    text, lines = _load(path)
+    text, lines = _load(pono, path, timeout)
     bads = _bad_ids(lines)
     selected = bads if property_ids is None else list(property_ids)
     for property_id in selected:
@@ -342,7 +393,7 @@ def read_transition_system(pono: str, path: Path, timeout: float = 300.0) -> Tra
     formula, at both steps).
     """
     start = perf_counter()
-    text, lines = _load(path)
+    text, lines = _load(pono, path, timeout)
     first = max((line.id for line in lines), default=0) + 1
     placeholder = [f"{first} sort bitvec 1", f"{first + 1} zero {first}", f"{first + 2} bad {first + 1}"]
     with tempfile.TemporaryDirectory() as directory:
@@ -506,7 +557,7 @@ class Btor2Writer:
             return result
         if kind in (z3.Z3_OP_ROTATE_LEFT, z3.Z3_OP_ROTATE_RIGHT,
                     z3.Z3_OP_EXT_ROTATE_LEFT, z3.Z3_OP_EXT_ROTATE_RIGHT):
-            # Written with shifts: Pono misreads BTOR2 `rol`/`ror` (see MISREAD_BY_PONO).
+            # Use shifts for compatibility with older Pono builds that misread BTOR2 rotates.
             width = expr.size()
             if kind in (z3.Z3_OP_ROTATE_LEFT, z3.Z3_OP_ROTATE_RIGHT):
                 amount = self.const(expr.params()[0] % width, width)
