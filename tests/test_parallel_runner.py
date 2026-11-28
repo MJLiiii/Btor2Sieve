@@ -55,6 +55,8 @@ elif behavior in {"final-child-memory", "final-child-cpu"}:
     sys.exit(child.wait())
 elif behavior == "final-cpu":
     exec(cpu_work.format(1.2))
+elif behavior == "final-wall":
+    time.sleep(1.2)
 elif behavior == "waited-cpu":
     child.wait()
     subprocess.run([sys.executable, "-c", child_code], check=True)
@@ -210,14 +212,35 @@ def test_worker_cleanup_does_not_count_against_wall_limit(tmp_path, monkeypatch)
     assert_stopped(pids)
 
 
+def test_wall_limit_is_rechecked_when_worker_exits_between_polls(tmp_path, monkeypatch):
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except (AttributeError, OSError):
+        pytest.skip("pidfd is unavailable")
+    module = runner()
+    select_ready = module.select.select
+
+    def delayed_poll(readable, writable, exceptional, timeout):
+        return select_ready(readable, writable, exceptional, 5)
+
+    monkeypatch.setattr(module.select, "select", delayed_poll)
+    (run, _, failed), out, _, pids, _ = run_with_worker(
+        tmp_path, monkeypatch, "final-wall", module=module, wall_limit_s=1)
+    receipt = json.loads((out / "run-status.json").read_text())["models"][0]
+    assert failed and run["outcomes"] == {"wall-limit": 1}
+    assert receipt["returncode"] == 0 and receipt["resources"]["wall_seconds"] >= 1
+    assert_stopped(pids)
+
+
 def test_memory_peaks_at_different_times_are_not_added(tmp_path):
     # An extraction's wait4 peak includes fork/exec startup, so run the
     # supervisor in a fresh interpreter independent of pytest's memory use.
     controller = f"""import sys
 from pathlib import Path
+from pytest import MonkeyPatch
 sys.path.insert(0, {str(ROOT / 'tests')!r})
-from test_parallel_runner import assert_stopped, pytest, run_with_worker
-with pytest.MonkeyPatch.context() as monkeypatch:
+from test_parallel_runner import assert_stopped, run_with_worker
+with MonkeyPatch.context() as monkeypatch:
     _, _, _, pids, _ = run_with_worker(Path({str(tmp_path)!r}), monkeypatch,
                                       'nonconcurrent-memory', memory_limit_mib=64)
     assert_stopped(pids)
