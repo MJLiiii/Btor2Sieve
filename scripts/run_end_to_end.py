@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 
 from btor2sieve.pono import pono_identity, scan, sha256_file
@@ -23,15 +24,26 @@ from scripts.full_suite_trial import BASELINE_FIRST, BOUND, ENGINES
 from scripts.run_repaired_suite import MANIFEST_SHA256, PONO_SHA256, progress
 
 
-# Later repetitions are skipped when both sides time out in this repetition.
+# Later repetitions are skipped when both sides end unsolved at a resource limit here.
 SKIP_SOURCE = 1
+UNSOLVED_LIMITS = ("timeout", "oom")
 # Sampled resident plus swapped memory of each invocation's process group, both sides.
 MEMORY_LIMIT_MIB = 3072
 # The constrained tool falls back to direct Pono if it has not started solving by then.
 PREPARE_SECONDS = 300
 ROWS_PER_CASE = len(ENGINES) * len(BASELINE_FIRST)
 # Protocol fields that may differ between runs resuming the same study.
-RUN_FIELDS = ("run", "runs", "commit", "pinned_cpus")
+RUN_FIELDS = ("run", "runs", "commit", "pinned_cpus", "host")
+# Seconds between heartbeat lines while pairs that may take two hours run.
+HEARTBEAT_SECONDS = 300
+
+
+def host_memory_mib():
+    with open("/proc/meminfo") as meminfo:
+        for line in meminfo:
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) >> 10
+    return None
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
@@ -119,37 +131,111 @@ def measure(case, engine, repetition, baseline_first, pono, timeout, workspace, 
     return row
 
 
-def skipped(case, engine, repetition, baseline_first, timeout):
-    """Record a repetition not run because both sides of SKIP_SOURCE hit the deadline."""
-    detail = f"Not run: both sides exceeded the {timeout:g}s wall deadline in repetition {SKIP_SOURCE}"
-    side = dict(verdict="timeout", seconds=None, returncode=None, detail=detail, stage="skipped", phase=None)
+def skipped(case, engine, repetition, baseline_first, timeout, source):
+    """Record a repetition not run because both sides of SKIP_SOURCE hit a resource limit."""
+    def side(name):
+        verdict = source[name]["verdict"]
+        detail = f"Not run: this side ended with {verdict} in repetition {SKIP_SOURCE}, as did the other"
+        return dict(verdict=verdict, seconds=None, returncode=None, detail=detail, stage="skipped", phase=None)
     return dict(model=case.model, property_id=case.property_id, input_sha256=case.digest,
                 engine=engine, repetition=repetition, baseline_first=baseline_first,
                 timeout_seconds=timeout, bound=BOUND, cpu=next(iter(os.sched_getaffinity(0))),
-                skipped={"reason": "paired_timeout", "source_repetition": SKIP_SOURCE},
-                baseline=dict(side), constrained=dict(side, evidence=None))
+                skipped={"reason": "paired_unsolved", "source_repetition": SKIP_SOURCE},
+                baseline=side("baseline"), constrained=dict(side("constrained"), evidence=None))
 
 
-def measure_case(case, directory, workspace, pono, timeout, evidence_root=None):
+def _publish_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value))
+    temporary.replace(path)
+
+
+def report_pair(row):
+    """Report one finished pair as a row of the run's `pairs` table."""
+    m = {"property": f"{row['model']}#{row['property_id']}", "engine": row["engine"],
+         "repetition": row["repetition"], "baseline": row["baseline"]["verdict"],
+         "constrained": row["constrained"]["verdict"],
+         "constrained_stage": row["constrained"]["stage"]}
+    for side in ("baseline", "constrained"):
+        if row[side]["seconds"] is not None:
+            m[f"{side}_s"] = round(row[side]["seconds"], 2)
+    print("::orx::", json.dumps({"row": "pairs", "m": m}), flush=True)
+
+
+def measure_case(case, directory, workspace, pono, timeout, evidence_root=None, status_dir=None):
     evidence_root = workspace / "evidence" if evidence_root is None else evidence_root
     directory.mkdir(parents=True)
     trial_file = directory / "trials.jsonl"
+    status = None if status_dir is None else status_dir / f"worker-{os.getpid()}.json"
     with trial_file.open("x", buffering=1) as trials:
         for engine in ENGINES:
-            skip = False
+            source = None
             for rep, first in enumerate(BASELINE_FIRST, 1):
-                if skip:
-                    row = skipped(case, engine, rep, first, timeout)
+                if source is not None:
+                    row = skipped(case, engine, rep, first, timeout, source)
                 else:
+                    if status is not None:
+                        _publish_json(status, dict(model=case.model, property_id=case.property_id, engine=engine,
+                                                   repetition=rep, started=time.time()))
                     row = measure(case, engine, rep, first, pono, timeout, workspace, evidence_root)
-                    skip = rep == SKIP_SOURCE and all(row[side]["verdict"] == "timeout"
-                                                      for side in ("baseline", "constrained"))
+                    if rep == SKIP_SOURCE and all(row[side]["verdict"] in UNSOLVED_LIMITS
+                                                  for side in ("baseline", "constrained")):
+                        source = row
                 print(json.dumps(row, allow_nan=False), file=trials)
+                report_pair(row)
                 counter = run_full_suite.paired_progress
                 with counter.get_lock():
                     counter.value += 1
                     progress("verification", step=counter.value, m={"trial_pairs": counter.value})
+    if status is not None:
+        status.unlink(missing_ok=True)
     return trial_file
+
+
+def tally(out):
+    """Count outcomes so far across every case file of the study."""
+    counts = dict(baseline_solved=0, constrained_solved=0, constrained_fallbacks=0, oom_sides=0,
+                  skipped_pairs=0, measured_pairs=0)
+    for trial_file in (out / "cases").glob("*/*/trials.jsonl"):
+        try:
+            lines = trial_file.read_text().splitlines()
+        except FileNotFoundError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue  # A line being written.
+            counts["skipped_pairs" if "skipped" in row else "measured_pairs"] += 1
+            for side in ("baseline", "constrained"):
+                result = row.get(side, {})
+                counts[f"{side}_solved"] += result.get("verdict") in ("sat", "unsat")
+                counts["oom_sides"] += result.get("verdict") == "oom" and result.get("stage") != "skipped"
+            counts["constrained_fallbacks"] += row.get("constrained", {}).get("stage") == "fallback"
+    return counts
+
+
+def heartbeat(out, status_dir):
+    """Say what each worker is doing and report running outcome counts."""
+    now, active = time.time(), []
+    for path in sorted(status_dir.glob("worker-*.json")):
+        try:
+            active.append(json.loads(path.read_text()))
+        except (FileNotFoundError, ValueError):
+            continue
+    longest = max((now - item["started"] for item in active), default=0.0)
+    counts = tally(out)
+    described = "; ".join(f"{item['model']}#{item['property_id']} {item['engine']} rep {item['repetition']} "
+                          f"for {(now - item['started']) / 60:.0f} min" for item in active) or "none"
+    print(f"Heartbeat: {len(active)} active ({described}); " +
+          ", ".join(f"{name} {value}" for name, value in counts.items()), flush=True)
+    progress("verification", m={**counts, "active_workers": len(active),
+                                "longest_active_minutes": round(longest / 60, 1)})
+
+
+def _heartbeats(out, status_dir, stop, interval):
+    while not stop.wait(interval):
+        heartbeat(out, status_dir)
 
 
 def case_directory(out, case):
@@ -253,11 +339,13 @@ def main(argv=None):
                                   action="direct Pono on the original input for the remaining time"),
                     engines=ENGINES, bound=BOUND, baseline_first=BASELINE_FIRST, workers=args.workers,
                     pinned_cpus=cpus,
-                    repetition_policy=dict(skip_after_paired_timeout=True, source_repetition=SKIP_SOURCE,
-                                           skipped_outcome="timeout", par2="penalty",
+                    repetition_policy=dict(skip_after_paired_unsolved=list(UNSOLVED_LIMITS),
+                                           source_repetition=SKIP_SOURCE,
+                                           skipped_outcome="each side repeats its source outcome", par2="penalty",
                                            timing_medians="excluded"),
                     properties=len(cases), pairs=total, manifest_sha256=manifest_digest, pono=identity,
-                    code_sha256=code, commit=os.environ.get("ORX_COMMIT"), run=run)
+                    code_sha256=code, commit=os.environ.get("ORX_COMMIT"), run=run,
+                    host=dict(memory_mib=host_memory_mib(), cpus=os.cpu_count()))
     lock = open_study(out, protocol)
     if args.out_root is not None and run:
         link = args.out_root / run
@@ -277,14 +365,27 @@ def main(argv=None):
     for cpu in cpus:
         queue.put(cpu)
     evidence_root = out / "evidence"
-    with ProcessPoolExecutor(max_workers=len(cpus), mp_context=context, initializer=run_full_suite.pin_worker,
-                             initargs=(queue, context.Value("i", finished))) as pool:
-        futures = {pool.submit(measure_case, case, case_directory(out, case), scratch, identity["path"],
-                               args.tool_wall_seconds, evidence_root): case for case in pending}
-        for future in as_completed(futures):
-            future.result()
-            case = futures[future]
-            done[case] = completed_rows(case_directory(out, case))
+    status_dir = out / "active"
+    shutil.rmtree(status_dir, ignore_errors=True)  # Workers of an earlier, interrupted run.
+    status_dir.mkdir()
+    heartbeat(out, status_dir)
+    stop = threading.Event()
+    beats = threading.Thread(target=_heartbeats, args=(out, status_dir, stop, HEARTBEAT_SECONDS), daemon=True)
+    beats.start()
+    try:
+        with ProcessPoolExecutor(max_workers=len(cpus), mp_context=context,
+                                 initializer=run_full_suite.pin_worker,
+                                 initargs=(queue, context.Value("i", finished))) as pool:
+            futures = {pool.submit(measure_case, case, case_directory(out, case), scratch, identity["path"],
+                                   args.tool_wall_seconds, evidence_root, status_dir): case for case in pending}
+            for future in as_completed(futures):
+                future.result()
+                case = futures[future]
+                done[case] = completed_rows(case_directory(out, case))
+    finally:
+        stop.set()
+        beats.join()
+    heartbeat(out, status_dir)
     rows = [row for case in cases for row in done[case]]
     ledger = out / "verification-trials.jsonl"
     temporary = ledger.with_suffix(".tmp")
@@ -293,7 +394,8 @@ def main(argv=None):
     progress("audit", step=0, of=1)
     summary = write_summary(rows, out, manifest=properties, engines=ENGINES, order=BASELINE_FIRST,
                             timeout_seconds=args.tool_wall_seconds, bound=BOUND, skip_source=SKIP_SOURCE,
-                            prepare_seconds=PREPARE_SECONDS)
+                            prepare_seconds=PREPARE_SECONDS, memory_limit_mib=MEMORY_LIMIT_MIB,
+                            host_memory_mib=protocol["host"]["memory_mib"])
     exit_code = int(bool(summary["integrity_errors"]))
     progress("audit", step=1, of=1, m={"audit_exit": exit_code, "issues": summary["errors"],
                                        "integrity_errors": summary["integrity_errors"]})

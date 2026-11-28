@@ -42,7 +42,8 @@ class Result:
     fallback: str | None = None
 
 
-INFERRED_TIMEOUT = Result("timeout", stage="skipped", inferred=True)
+# Resource-limit outcomes after which later repetitions may be skipped.
+UNSOLVED_LIMITS = frozenset({"timeout", "oom"})
 
 
 def _seconds(value):
@@ -228,30 +229,34 @@ def _read_result(row, key, side, timeout_seconds, issues, prepare_seconds=None):
 
 
 def _skipped_result(row, key, skip_source, issues):
-    """Accept a repetition recorded as not run after a paired timeout in ``skip_source``."""
+    """Accept a repetition not run because both sides of ``skip_source`` hit a resource limit.
+
+    Each side repeats its source verdict (timeout or oom); the source is checked later.
+    """
     context = _key_details(key)
-    marker = {"reason": "paired_timeout", "source_repetition": skip_source}
+    marker = {"reason": "paired_unsolved", "source_repetition": skip_source}
     sides = [row.get(side) for side in SIDES]
     if (skip_source is None or row.get("skipped") != marker or key[3] <= skip_source
-            or any(not isinstance(raw, Mapping) or raw.get("verdict") != "timeout"
+            or any(not isinstance(raw, Mapping) or raw.get("verdict") not in UNSOLVED_LIMITS
                    or raw.get("stage") != "skipped" or raw.get("seconds") is not None
                    or raw.get("returncode") is not None for raw in sides)
             or sides[1].get("evidence") is not None):
         issues.append({"code": "invalid_skip", **context, "detail": "Invalid skipped repetition record"})
         return {side: Result("invalid") for side in SIDES}
-    return {side: INFERRED_TIMEOUT for side in SIDES}
+    return {side: Result(raw["verdict"], stage="skipped", inferred=True) for side, raw in zip(SIDES, sides)}
 
 
 def _check_skip_sources(trials, skip_source, issues):
-    """Require each skipped repetition's source to be an executed timeout on both sides."""
+    """Require each skipped side to repeat an executed resource-limit verdict of its source."""
     for key, pair in trials.items():
         if not any(result.inferred for result in pair.values()):
             continue
         source = trials.get((*key[:3], skip_source), {})
-        if not all(side in source and source[side].verdict == "timeout" and not source[side].inferred
+        if not all(side in source and source[side].verdict in UNSOLVED_LIMITS
+                   and source[side].verdict == pair[side].verdict and not source[side].inferred
                    and source[side].stage in ("execution", "fallback") for side in SIDES):
             issues.append({"code": "invalid_skip", **_key_details(key),
-                           "detail": f"Repetition {skip_source} did not time out on both sides"})
+                           "detail": f"Repetition {skip_source} does not match a paired resource limit"})
             trials[key] = {side: Result("invalid") for side in SIDES}
 
 
@@ -323,7 +328,7 @@ def _per_side(results, penalty):
         "outcomes": {outcome: outcomes[outcome] for outcome in OUTCOMES},
         "solved": sum(outcomes[verdict] for verdict in DEFINITE),
         "late_verdicts": sum(result.late_verdict is not None for result in results),
-        "inferred_timeouts": sum(result.inferred for result in results),
+        "inferred_unsolved": sum(result.inferred for result in results),
         "fallbacks": {reason: sum(result.fallback == reason for result in results) for reason in FALLBACK_REASONS},
         "par2_seconds": fsum((result.seconds if result.verdict in DEFINITE else penalty) / len(results)
                              for result in results) if results else None,
@@ -356,7 +361,7 @@ def _metrics(pairs, penalty):
 
 
 def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound, skip_source=None,
-               prepare_seconds=None):
+               prepare_seconds=None, memory_limit_mib=None, host_memory_mib=None):
     engines, order = tuple(engines), tuple(order)
     expected = _configuration(manifest, engines, order, timeout_seconds, bound)
     issues = []
@@ -378,8 +383,9 @@ def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound, skip_s
         "bound": bound,
         "timeout_seconds": timeout_seconds,
         "baseline_first": list(order),
-        "skip_after_paired_timeout_in_repetition": skip_source,
+        "skip_after_paired_unsolved_in_repetition": skip_source,
         "preparation_budget_seconds": prepare_seconds,
+        "memory": {"limit_mib_per_invocation": memory_limit_mib, "host_mib": host_memory_mib},
         "timing": {
             "tool_seconds": "Supervisor wall time per side through observed completion or cutoff",
             "baseline_solver_seconds": "Wall time of completed direct Pono invocations, including parsing",
@@ -423,11 +429,19 @@ def _report(summary):
         f"PAR-2 averages all scheduled trials. Each on-time SAT or UNSAT contributes its "
         f"tool time. Every other outcome contributes {2 * timeout:g} s.",
         "",
-        *([f"When both sides of repetition {summary['skip_after_paired_timeout_in_repetition']} time out, "
-           "the later repetitions of that property and engine are not run. They count as timeouts "
-           "with the PAR-2 penalty, have no timing samples, and appear with stage `skipped` under "
-           "limits and failures.", ""]
-          if summary["skip_after_paired_timeout_in_repetition"] is not None else []),
+        *([f"When both sides of repetition {summary['skip_after_paired_unsolved_in_repetition']} end "
+           "unsolved at the deadline or the memory limit, the later repetitions of that property and engine "
+           "are not run. Each side repeats its recorded outcome with the PAR-2 penalty, has no timing "
+           "samples, and appears with stage `skipped` under limits and failures.", ""]
+          if summary["skip_after_paired_unsolved_in_repetition"] is not None else []),
+        *([f"Each invocation, on either side, is limited to {summary['memory']['limit_mib_per_invocation']:,} MiB "
+           "of sampled resident plus swapped memory"
+           + (f" on a host with {summary['memory']['host_mib']:,} MiB in total" if summary['memory']['host_mib'] else "")
+           + ". OOM means that this host's memory limit ended the invocation, not that the tool failed; "
+           "with more memory such a property may be solved or time out instead. Several memory-heavy "
+           "invocations running at once can also push the host into swap, which slows the timings of "
+           "that period.", ""]
+          if summary["memory"]["limit_mib_per_invocation"] is not None else []),
         *([f"The constrained tool falls back to direct Pono on the original input when its preparation "
            f"(startup, extraction, replay and staging) has not finished within "
            f"{summary['preparation_budget_seconds']:g} s, exceeds the memory limit, or fails. The fallback "
@@ -479,6 +493,7 @@ def write_summary(
     rows: Iterable[Mapping], destination: Path | str, *, manifest: dict[str, list[int]],
     engines: Iterable[str], order: Iterable[bool], timeout_seconds: float, bound: int,
     skip_source: int | None = None, prepare_seconds: float | None = None,
+    memory_limit_mib: int | None = None, host_memory_mib: int | None = None,
 ) -> dict:
     """Write end-to-end JSON and Markdown summaries for the scheduled pairs.
 
@@ -490,7 +505,8 @@ def write_summary(
     """
     summary = _summarize(rows, manifest=manifest, engines=engines, order=order,
                          timeout_seconds=timeout_seconds, bound=bound, skip_source=skip_source,
-                         prepare_seconds=prepare_seconds)
+                         prepare_seconds=prepare_seconds, memory_limit_mib=memory_limit_mib,
+                         host_memory_mib=host_memory_mib)
     output = Path(destination)
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as staging:

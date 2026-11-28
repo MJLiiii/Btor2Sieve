@@ -103,7 +103,9 @@ both replays run without a per-query timeout. All of these steps share one
 monotonic wall deadline starting before process launch. A timeout terminates
 the invocation's process group and records the active phase. Both sides run
 under the same sampled memory limit of 3 GiB of resident plus swapped memory in
-every phase, and exceeding it records `oom`.
+every phase, and exceeding it records `oom`. The report states the limit and the
+host's total memory: OOM means this host ran out of memory for the invocation,
+not that the tool failed.
 
 If the constrained tool has not started solving within 300 seconds, exceeds the
 memory limit before solving, or fails before solving, the supervisor stops it
@@ -113,11 +115,17 @@ and in which phase preparation stopped. The report counts fallbacks by reason.
 A replay mismatch is always an integrity error, even when the tool fell back.
 
 Each property and engine runs the first ABBA repetition in full. If both sides
-reach the deadline there, the remaining repetitions are recorded as skipped
-rather than executed. A skipped record has stage `skipped`, no seconds, and no
-evidence. The summary validates it against its source repetition, counts it as
-a timeout with the PAR-2 penalty, and leaves it out of timing medians. Any other
-first-repetition outcome runs every repetition.
+end unsolved there, at the deadline or the memory limit, the remaining
+repetitions are recorded as skipped rather than executed. A skipped record has
+stage `skipped`, repeats each side's first-repetition outcome, and has no
+seconds and no evidence. The summary validates it against its source
+repetition, gives it the PAR-2 penalty, and leaves it out of timing medians. Any
+other first-repetition outcome runs every repetition.
+
+Every finished pair is reported as a row of the run's `pairs` table. Every five
+minutes a heartbeat line names each worker's property, engine, repetition and
+elapsed time, and reports running counts of solved sides, fallbacks, OOM sides
+and skipped pairs.
 
 The study directory is named after a digest of the measured code, and a run
 with the same code and protocol resumes it: finished properties are kept,

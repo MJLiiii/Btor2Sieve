@@ -239,13 +239,12 @@ def timeout_result(seconds=TIMEOUT):
                 detail="Exceeded the deadline", returncode=None)
 
 
-def skipped_trial(rep, *, prop=3, engine="ic3ia"):
-    side = dict(verdict="timeout", seconds=None, returncode=None, detail="Not run",
-                stage="skipped", phase=None)
+def skipped_trial(rep, *, prop=3, engine="ic3ia", baseline="timeout", constrained="timeout"):
+    side = dict(seconds=None, returncode=None, detail="Not run", stage="skipped", phase=None)
     return dict(model=MODEL, property_id=prop, engine=engine, repetition=rep, input_sha256=f"{prop:064x}",
                 baseline_first=ABBA[rep - 1], bound=BOUND, timeout_seconds=TIMEOUT,
-                skipped={"reason": "paired_timeout", "source_repetition": 1},
-                baseline=dict(side), constrained=dict(side, evidence=None))
+                skipped={"reason": "paired_unsolved", "source_repetition": 1},
+                baseline=dict(side, verdict=baseline), constrained=dict(side, verdict=constrained, evidence=None))
 
 
 def abba_trial(rep, **kwargs):
@@ -259,11 +258,11 @@ def test_skipped_repetitions_after_paired_timeout_count_as_timeouts(tmp_path):
         rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
         timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1)
     assert summary["errors"] == 0
-    assert summary["skip_after_paired_timeout_in_repetition"] == 1
+    assert summary["skip_after_paired_unsolved_in_repetition"] == 1
     for side in ("baseline", "constrained"):
         metrics = summary["overall"][side]
         assert metrics["outcomes"]["timeout"] == 4
-        assert metrics["inferred_timeouts"] == 3
+        assert metrics["inferred_unsolved"] == 3
         assert metrics["par2_seconds"] == 2 * TIMEOUT
         assert metrics["tool_timing"]["samples"] == 1
         assert {"outcome": "timeout", "stage": "skipped", "phase": "unrecorded", "trials": 3} in \
@@ -374,4 +373,31 @@ def test_fallback_timeout_can_start_a_repetition_skip(tmp_path):
     summary = write_summary(rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
                             timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1, prepare_seconds=5)
     assert summary["errors"] == 0
-    assert summary["overall"]["constrained"]["inferred_timeouts"] == 3
+    assert summary["overall"]["constrained"]["inferred_unsolved"] == 3
+
+
+def oom_result(seconds=4):
+    return dict(verdict="oom", seconds=seconds, phase="solving", stage="execution",
+                detail="Exceeded the memory limit", returncode=None)
+
+
+def test_paired_oom_and_timeout_skip_repeats_each_sides_outcome(tmp_path):
+    rows = [abba_trial(1, baseline=oom_result(), constrained=timeout_result()),
+            *(skipped_trial(rep, baseline="oom") for rep in (2, 3, 4))]
+    summary = write_summary(rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
+                            timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1,
+                            memory_limit_mib=3072, host_memory_mib=13666)
+    assert summary["errors"] == 0
+    assert summary["overall"]["baseline"]["outcomes"]["oom"] == 4
+    assert summary["overall"]["constrained"]["outcomes"]["timeout"] == 4
+    assert summary["memory"] == {"limit_mib_per_invocation": 3072, "host_mib": 13666}
+    report = (tmp_path / "end_to_end_report.md").read_text()
+    assert "3,072 MiB" in report and "13,666 MiB" in report and "not that the tool failed" in report
+
+
+def test_skipped_outcome_must_match_its_source(tmp_path):
+    rows = [abba_trial(1, baseline=timeout_result(), constrained=timeout_result()),
+            skipped_trial(2, baseline="oom"), skipped_trial(3), skipped_trial(4)]
+    summary = write_summary(rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
+                            timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1)
+    assert [issue["code"] for issue in summary["issues"]] == ["invalid_skip"]

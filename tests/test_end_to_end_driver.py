@@ -83,7 +83,7 @@ def test_paired_timeout_in_first_repetition_skips_later_repetitions(tmp_path, mo
     assert [(row["engine"], row["repetition"]) for row in skipped] == [("ic3ia", 2), ("ic3ia", 3), ("ic3ia", 4)]
     assert [row["baseline_first"] for row in skipped] == [False, False, True]
     for row in skipped:
-        assert row["skipped"] == {"reason": "paired_timeout", "source_repetition": 1}
+        assert row["skipped"] == {"reason": "paired_unsolved", "source_repetition": 1}
         assert row["baseline"]["stage"] == row["constrained"]["stage"] == "skipped"
         assert row["baseline"]["seconds"] is None and row["constrained"]["evidence"] is None
 
@@ -132,3 +132,34 @@ def test_rerun_refuses_a_study_with_a_different_protocol(tmp_path):
     assert _study(tmp_path, out, tmp_path / "scratch1").returncode == 0
     other = _study(tmp_path, out, tmp_path / "scratch2", "--workers", "2")
     assert other.returncode != 0 and "different protocol" in other.stderr
+
+
+def test_paired_oom_and_timeout_also_skips_and_reports_rows(tmp_path, monkeypatch, capsys):
+    calls, rows, _ = _run_case(tmp_path, monkeypatch, {"ic3ia": ("oom", "timeout"), "ind": ("oom", "sat")})
+    assert calls == [("ic3ia", 1), *(("ind", rep) for rep in (1, 2, 3, 4))]
+    skipped = [row for row in rows if "skipped" in row]
+    assert {(row["baseline"]["verdict"], row["constrained"]["verdict"]) for row in skipped} == {("oom", "timeout")}
+    reported = [json.loads(line.split("::orx:: ", 1)[1]) for line in capsys.readouterr().out.splitlines()
+                if line.startswith("::orx::") and '"row"' in line]
+    assert len(reported) == 8 and reported[1]["m"]["constrained_stage"] == "skipped"
+    assert "baseline_s" not in reported[1]["m"] and reported[0]["m"]["baseline_s"] == 1.0
+
+
+def test_heartbeat_reports_active_workers_and_running_counts(tmp_path, capsys):
+    import time
+    from scripts import run_end_to_end
+    out, active = tmp_path / "study", tmp_path / "study/active"
+    (out / "cases/m0000/bad-3").mkdir(parents=True)
+    active.mkdir()
+    rows = [dict(baseline=_side("sat"), constrained=dict(_side("unsat"), stage="fallback")),
+            dict(baseline=_side("oom"), constrained=_side("timeout")),
+            dict(skipped={}, baseline=dict(_side("oom"), stage="skipped"), constrained=_side("timeout"))]
+    (out / "cases/m0000/bad-3/trials.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows) + "{partial")
+    (active / "worker-1.json").write_text(json.dumps(dict(model="m.btor2", property_id=3, engine="ind",
+                                                          repetition=1, started=time.time() - 600)))
+    run_end_to_end.heartbeat(out, active)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("Heartbeat: 1 active (m.btor2#3 ind rep 1 for 10 min)")
+    m = json.loads(lines[1].split("::orx:: ", 1)[1])["m"]
+    assert m == dict(baseline_solved=1, constrained_solved=1, constrained_fallbacks=1, oom_sides=1,
+                     skipped_pairs=1, measured_pairs=2, active_workers=1, longest_active_minutes=10.0)
