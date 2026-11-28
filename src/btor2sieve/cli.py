@@ -25,6 +25,13 @@ def _positive(text: str) -> int:
     return value
 
 
+def _nonnegative(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Extract BTOR2 word-level constraints with independent SMT validation.")
     parser.add_argument("--version", action="version", version=f"Btor2Sieve {__version__}")
@@ -55,12 +62,14 @@ def _parser() -> argparse.ArgumentParser:
                          help="source selection width limit (default: 64; implied requires --matched-budgets)")
         run.add_argument("--max-queries", type=_positive,
                          help="discovery query budget (default: 256; implied requires --matched-budgets)")
-        run.add_argument("--timeout-ms", type=_positive, default=1000, help="timeout per SMT query, in milliseconds")
+        run.add_argument("--timeout-ms", type=_nonnegative, default=1000,
+                         help="milliseconds per extraction SMT query (default: 1000, 0 disables the timeout)")
         run.add_argument("--reuse", action="store_true", help="revalidate accepted property facts against other properties")
         run.add_argument("--max-reuse", type=_positive, default=100, help="reuse query limit per target property")
         run.add_argument("--pono", default="pono", help="Pono executable (default: pono on PATH)")
-        run.add_argument("--pono-timeout", type=_positive, default=300,
-                         help="seconds Pono may take to print one property (default: 300)")
+        run.add_argument("--pono-timeout", type=_nonnegative, default=300,
+                         help="seconds per Pono property or transition-system read "
+                              "(default: 300, 0 disables the timeout)")
     replay = commands.add_parser("replay", help="recheck exported obligations with Z3 or independent cvc5")
     replay.add_argument("input", type=Path, help="report directory, results.json, or one .smt2 file")
     replay.add_argument("--backend", choices=("z3", "cvc5"), default="z3")

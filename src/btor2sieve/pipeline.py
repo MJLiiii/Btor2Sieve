@@ -109,8 +109,8 @@ def analyze(paths: list[Path], output: Path, options: GenerationOptions, reuse: 
                          "--reuse and --property do not apply")
     if max_reuse <= 0:
         raise ValueError("max_reuse must be positive")
-    if pono_timeout <= 0:
-        raise ValueError("pono_timeout must be positive")
+    if pono_timeout < 0:
+        raise ValueError("pono_timeout must be nonnegative")
     check_options(options)
     # Resolve Pono before creating output, so a missing binary leaves nothing behind.
     identity = pono_identity(pono)
@@ -225,8 +225,9 @@ def _model_entry(path: Path, model_id: str, model: PonoModel, options: Generatio
         coverage = ("Candidate, source-term, width, and discovery-query budgets apply. Completion "
                     "means the configured bounded search finished; it does not claim full cone coverage.")
     else:
-        coverage = ("Candidate, term, width, and discovery-query caps are unused; each solver query "
-                    "has a timeout. Completion describes the implemented finite templates and "
+        timeout = "has a timeout" if options.timeout_ms else "runs without a timeout"
+        coverage = (f"Candidate, term, width, and discovery-query caps are unused; each solver query {timeout}. "
+                    "Completion describes the implemented finite templates and "
                     "discovery procedure, not all possible word-level consequences.")
     entry["warnings"].append("Property-implied extraction preserves native bit-vector and array "
                              "expressions. Only the selected property is assumed. " + coverage)

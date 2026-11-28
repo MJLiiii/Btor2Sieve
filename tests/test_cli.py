@@ -135,6 +135,39 @@ def test_extract_finds_native_word_equality_and_it_replays(tmp_path):
     assert result["mismatched"] == 0
 
 
+@pytest.mark.parametrize(("command", "method"), [("extract", "implied"), ("batch", "induction")])
+def test_zero_timeouts_allow_complete_extraction(tmp_path, monkeypatch, command, method):
+    model = write(tmp_path, """1 sort bitvec 1
+2 sort bitvec 4
+3 constd 2 5
+4 state 2 value
+5 init 2 4 3
+6 next 2 4 4
+7 ugt 1 4 3
+8 bad 7
+""")
+    timeouts = []
+    set_options = z3.Solver.set
+
+    def record_timeout(solver, *args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return set_options(solver, *args, **kwargs)
+
+    monkeypatch.setattr(z3.Solver, "set", record_timeout)
+    out = tmp_path / "report"
+    assert main([command, str(model), "--out", str(out), "--method", method,
+                 "--pono-timeout", "0", "--timeout-ms", "0"]) == 0
+    report = json.loads((out / "results.json").read_text())
+    (summary,) = report["summaries"]
+    assert report["configuration"]["timeout_ms"] == 0
+    assert report["errors"] == []
+    assert summary["search"]["complete"] and summary["search"]["validation_complete"]
+    assert summary["accepted"] > 0
+    if method == "implied":
+        assert summary["search"]["discovery_queries"] > 0
+    assert timeouts and set(timeouts) == {0}
+
+
 def test_inspect_and_batch_record_failures_without_losing_successes(tmp_path):
     good = write(tmp_path, MODEL, "good.btor2")
     bad = write(tmp_path, "1 sort bitvec 0\n", "bad.btor2")
@@ -185,7 +218,7 @@ def test_replay_detects_tampered_evidence(tmp_path, target):
 
 # --- Option checks (always before any output is written) ---------------------------
 
-def test_refuses_existing_output_and_reports_bad_options(tmp_path):
+def test_refuses_existing_output(tmp_path):
     model = write(tmp_path, MODEL)
     out = tmp_path / "existing"
     out.mkdir()
@@ -193,7 +226,19 @@ def test_refuses_existing_output_and_reports_bad_options(tmp_path):
     sentinel.write_text("keep me")
     assert run_cli("extract", model, "--out", out).returncode != 0
     assert sentinel.read_text() == "keep me"
-    assert run_cli("extract", model, "--out", tmp_path / "new", "--timeout-ms", 0).returncode != 0
+
+
+@pytest.mark.parametrize("arguments", [
+    ("extract", "--out", "unused", "--timeout-ms", "-1"),
+    ("batch", "--out", "unused", "--pono-timeout", "-1"),
+    ("replay", "--timeout-ms", "0"),
+    ("verify", "--out", "unused", "--timeout", "0"),
+])
+def test_timeout_flag_validation(arguments):
+    command, *options = arguments
+    with pytest.raises(SystemExit) as error:
+        main([command, "unused.btor2", *options])
+    assert error.value.code == 2
 
 
 @pytest.mark.parametrize("extra, message", [

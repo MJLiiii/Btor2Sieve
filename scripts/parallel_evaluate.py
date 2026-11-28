@@ -164,20 +164,23 @@ def _stop_and_reap(process):
 def _supervise(process, launched, limits, stopping, groups):
     """Supervise one worker. Extraction limits leave replays unaffected.
 
+    Zero CPU and wall limits disable their respective checks.
     Group memory is sampled, so brief simultaneous peaks can fall between
     polls. Linux wait4 adds the largest individual resident high-water mark,
     including pre-exec startup and any descendants reaped by the worker.
     """
     if limits is not None:
+        memory_limit = limits["memory_limit_mib"] << 20
+        cpu_limit, wall_limit = limits["cpu_limit_s"], limits["wall_limit_s"]
+        wall_deadline = launched + wall_limit if wall_limit else None
         try:
             resource.prlimit(process.pid, resource.RLIMIT_CORE, (0, 0))
-            # Kernel backstop in case sampling is delayed.
-            backstop = limits["cpu_limit_s"] + 1
-            resource.prlimit(process.pid, resource.RLIMIT_CPU, (backstop, backstop))
+            if cpu_limit:
+                # Kernel backstop in case sampling is delayed.
+                backstop = cpu_limit + 1
+                resource.prlimit(process.pid, resource.RLIMIT_CPU, (backstop, backstop))
         except ProcessLookupError:
             pass
-        memory_limit = limits["memory_limit_mib"] << 20
-        wall_deadline = launched + limits["wall_limit_s"]
     exceeded, cpu, peak, terminate_at = None, 0.0, 0, None
     try:
         # A pidfd becomes readable at exit, so wall time is not rounded to a poll.
@@ -197,10 +200,10 @@ def _supervise(process, launched, limits, stopping, groups):
                 sampled_cpu, memory = _sample(process.pid, groups)
                 cpu = max(cpu, sampled_cpu)
                 peak = max(peak, memory)
-                remaining = wall_deadline - perf_counter()
+                remaining = wall_deadline - perf_counter() if wall_deadline is not None else interval
                 if peak > memory_limit:
                     exceeded = "memory-limit"
-                elif cpu >= limits["cpu_limit_s"]:
+                elif cpu_limit and cpu >= cpu_limit:
                     exceeded = "cpu-limit"
                 elif remaining <= 0:
                     exceeded = "wall-limit"
@@ -222,9 +225,9 @@ def _supervise(process, launched, limits, stopping, groups):
     if limits is not None and exceeded is None and not stopping.is_set():
         if peak > memory_limit:
             exceeded = "memory-limit"
-        elif cpu >= limits["cpu_limit_s"]:
+        elif cpu_limit and cpu >= cpu_limit:
             exceeded = "cpu-limit"
-        elif wall >= limits["wall_limit_s"]:
+        elif wall_limit and wall >= wall_limit:
             exceeded = "wall-limit"
     return code, {"cpu_seconds": cpu, "wall_seconds": wall, "peak_memory_bytes": peak,
                   "exceeded": exceeded}

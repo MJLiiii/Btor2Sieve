@@ -59,8 +59,8 @@ def _smt2(solver: z3.Solver) -> str:
 
 
 def _check_limits(timeout_ms: int, rlimit: int) -> None:
-    if timeout_ms <= 0 or rlimit < 0:
-        raise ValueError("timeout_ms must be positive and rlimit nonnegative")
+    if timeout_ms < 0 or rlimit < 0:
+        raise ValueError("timeout_ms and rlimit must be nonnegative")
 
 
 @dataclass

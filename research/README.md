@@ -87,3 +87,19 @@ obligations and completed-model inputs. It retains original counts and replay
 receipts; it does not rerun a solver. The bundle's report retains resource-limit
 errors, so replaying it as one complete suite can return nonzero despite matching
 all available checks. A SHA-256 manifest inventories the packaged files.
+
+### One-hour end-to-end comparison
+
+The full-suite recipe in `scripts/run_c14.sh` sets `--tool-wall-seconds 3600`
+on `scripts.run_end_to_end`. Each input contains exactly one safety property.
+Corpus preparation copies single-property files byte for byte and removes the
+other `bad` directives from multi-property files before either tool starts.
+
+Each repetition launches Pono directly for the baseline. The constrained tool
+starts from the same bytes and performs fresh extraction, checks its evidence
+with Z3 and cvc5, writes the guarded constraints, and executes Pono. All of
+these steps share one monotonic wall deadline starting before process launch.
+A timeout terminates the invocation's process group and records the active
+phase. CPU pinning, engine choice, depth, and repetitions follow the local
+study protocol. HWMCC hardware and competition witness certification are
+outside this timing comparison.

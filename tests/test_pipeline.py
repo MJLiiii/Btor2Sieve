@@ -311,10 +311,12 @@ def test_partial_obligation_write_failure_removes_every_model_artifact(tmp_path,
     assert list((output / "obligations").iterdir()) == []
 
 
-@pytest.mark.parametrize("options", [GenerationOptions(timeout_ms=0),
-                                     GenerationOptions(matched_budgets=True, max_queries=0)])
-def test_invalid_options_rejected_before_output(tmp_path, options):
+@pytest.mark.parametrize("options, message", [
+    (GenerationOptions(timeout_ms=-1), "timeout_ms must be nonnegative"),
+    (GenerationOptions(matched_budgets=True, max_queries=0), "matched discovery budgets must be positive"),
+])
+def test_invalid_options_rejected_before_output(tmp_path, options, message):
     out = tmp_path / "out"
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(ValueError, match=message):
         pipeline.analyze([tmp_path / "unused.btor2"], out, options)
     assert not out.exists()

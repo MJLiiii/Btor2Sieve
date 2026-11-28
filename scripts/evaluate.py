@@ -49,9 +49,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--scopes", default="property", help="property scope (the only supported scope)")
     parser.add_argument("--filter", default="*", help="shell-style glob on paths relative to --benchmarks; * matches / too")
     parser.add_argument("--limit", type=int, help="maximum number of models after filtering and sorting")
-    parser.add_argument("--timeout-ms", type=int, default=1000)
+    parser.add_argument("--timeout-ms", type=int, default=1000,
+                        help="extraction solver timeout in milliseconds (default: 1000; 0 disables it)")
     parser.add_argument("--pono-timeout", type=int, default=300,
-                        help="Pono frontend time budget in seconds (default: 300)")
+                        help="Pono frontend time budget in seconds (default: 300; 0 disables it)")
     parser.add_argument("--max-candidates", type=int, help="proposal budget with a bounded policy (default: 80)")
     parser.add_argument("--max-terms", type=int, help="source-node budget with a bounded policy (default: 12)")
     parser.add_argument("--max-width", type=int, help="discovery width with a bounded policy (default: 64)")
@@ -61,9 +62,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--memory-limit-mib", type=int, default=4096,
                         help="resident plus swapped memory per benchmark (default: 4096 = 4 GiB)")
     parser.add_argument("--cpu-limit-s", type=int, default=300,
-                        help="CPU seconds per benchmark (default: 300)")
+                        help="CPU seconds per benchmark (default: 300; 0 disables the limit)")
     parser.add_argument("--wall-limit-s", type=int, default=600,
-                        help="wall-clock seconds per benchmark (default: 600)")
+                        help="wall-clock seconds per benchmark (default: 600; 0 disables the limit)")
     parser.add_argument("--jobs", type=_jobs, default="auto",
                         help="concurrent benchmark processes; auto (default) uses as many as can each be "
                              f"guaranteed the memory limit, at most {MAX_AUTO_JOBS} and the usable CPUs")
@@ -81,12 +82,13 @@ def _check_arguments(parser: argparse.ArgumentParser, args) -> None:
         for key, default in MATCHED_DEFAULTS.items():
             if getattr(args, key) is None:
                 setattr(args, key, default)
-    if args.timeout_ms <= 0 or any(getattr(args, key) is not None and getattr(args, key) <= 0
-                                   for key in MATCHED_DEFAULTS):
+    if any(getattr(args, key) is not None and getattr(args, key) <= 0 for key in MATCHED_DEFAULTS):
         parser.error("all budgets must be positive")
-    for flag in ("memory_limit_mib", "cpu_limit_s", "wall_limit_s", "pono_timeout"):
-        if getattr(args, flag) <= 0:
-            parser.error(f"--{flag.replace('_', '-')} must be positive")
+    if args.memory_limit_mib <= 0:
+        parser.error("--memory-limit-mib must be positive")
+    for flag in ("cpu_limit_s", "wall_limit_s", "pono_timeout", "timeout_ms"):
+        if getattr(args, flag) < 0:
+            parser.error(f"--{flag.replace('_', '-')} must be nonnegative")
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit must be positive")
     if set(args.scopes.split(",")) != {"property"}:
@@ -211,9 +213,11 @@ def main() -> int:
     # Imported here so that this file can be loaded on its own (e.g. by tests).
     from parallel_evaluate import run_parallel
 
+    cpu_limit = f"{args.cpu_limit_s} s" if args.cpu_limit_s else "unlimited"
+    wall_limit = f"{args.wall_limit_s} s" if args.wall_limit_s else "unlimited"
     print(f"Evaluating {len(files)} selected BTOR2 files under {args.benchmarks} with {args.jobs} "
           f"worker{'s' if args.jobs > 1 else ''}; limits per benchmark: "
-          f"{args.memory_limit_mib} MiB memory, {args.cpu_limit_s} s CPU, {args.wall_limit_s} s wall", flush=True)
+          f"{args.memory_limit_mib} MiB memory, {cpu_limit} CPU, {wall_limit} wall", flush=True)
     out = destination / OUTPUT_DIRECTORY
     _save_status(destination, "running", args.jobs)
     try:

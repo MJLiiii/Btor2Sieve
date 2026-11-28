@@ -8,6 +8,7 @@ import resource
 import signal
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -131,12 +132,12 @@ def run_with_worker(tmp_path, monkeypatch, behavior, *, module=None, **limits):
 
 @pytest.mark.parametrize("behavior, limits, outcome", [
     ("memory", {"memory_limit_mib": 64}, "memory-limit"),
-    ("child-memory", {"memory_limit_mib": 64}, "memory-limit"),
+    ("child-memory", {"memory_limit_mib": 64, "cpu_limit_s": 0, "wall_limit_s": 0}, "memory-limit"),
     ("combined-memory", {"memory_limit_mib": 64}, "memory-limit"),
     ("cpu", {"cpu_limit_s": 1}, "cpu-limit"),
-    ("child-cpu", {"cpu_limit_s": 1}, "cpu-limit"),
+    ("child-cpu", {"cpu_limit_s": 1, "wall_limit_s": 0}, "cpu-limit"),
     ("waited-cpu", {"cpu_limit_s": 1}, "cpu-limit"),
-    ("wall", {"wall_limit_s": 1}, "wall-limit"),
+    ("wall", {"cpu_limit_s": 0, "wall_limit_s": 1}, "wall-limit"),
 ])
 def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkeypatch, behavior, limits, outcome):
     (run, rows, failed), out, launched, pids, seconds = run_with_worker(tmp_path, monkeypatch, behavior, **limits)
@@ -174,7 +175,8 @@ def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkey
 
 @pytest.mark.parametrize("behavior, limits, outcome, metric, threshold", [
     ("final-memory", {"memory_limit_mib": 64}, "memory-limit", "peak_memory_bytes", 64 << 20),
-    ("final-child-memory", {"memory_limit_mib": 64}, "memory-limit", "peak_memory_bytes", 64 << 20),
+    ("final-child-memory", {"memory_limit_mib": 64, "cpu_limit_s": 0, "wall_limit_s": 0},
+     "memory-limit", "peak_memory_bytes", 64 << 20),
     ("final-cpu", {"cpu_limit_s": 1}, "cpu-limit", "cpu_seconds", 1),
     ("final-child-cpu", {"cpu_limit_s": 1}, "cpu-limit", "cpu_seconds", 1),
 ])
@@ -210,6 +212,24 @@ def test_worker_cleanup_does_not_count_against_wall_limit(tmp_path, monkeypatch)
     assert receipt["resources"]["wall_seconds"] < 1
     assert receipt["resources"]["exceeded"] is None
     assert_stopped(pids)
+
+
+def test_supervisor_records_usage_without_cpu_or_wall_limits():
+    module = runner()
+    launched = module.perf_counter()
+    command = [sys.executable, "-c", "import time\nuntil = time.process_time() + 1.2\n"
+               "while time.process_time() < until: pass"]
+    process = subprocess.Popen(command, start_new_session=True)
+    limits = {"memory_limit_mib": 4096, "cpu_limit_s": 0, "wall_limit_s": 0}
+    try:
+        code, usage = module._supervise(process, launched, limits, threading.Event(), module._ProcessGroups())
+    finally:
+        if process.returncode is None:
+            module._stop_and_reap(process)
+
+    assert code == 0 and usage["exceeded"] is None
+    assert usage["cpu_seconds"] > 1 and usage["wall_seconds"] > 1
+    assert 0 < usage["peak_memory_bytes"] <= 4096 << 20
 
 
 def test_wall_limit_is_rechecked_when_worker_exits_between_polls(tmp_path, monkeypatch):

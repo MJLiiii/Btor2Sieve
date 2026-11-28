@@ -10,6 +10,7 @@ import sys
 import pytest
 import z3
 
+from btor2sieve import pono
 from btor2sieve.cli import main
 from btor2sieve.implied import GenerationOptions
 from btor2sieve.pipeline import analyze
@@ -235,17 +236,17 @@ def test_transition_dump_requires_completion_marker(tmp_path, tail, error):
         read_transition_system(_fake_pono(tmp_path, STEP_DUMP + tail), path, timeout=0.5)
 
 
-def test_frontend_stops_after_complete_dump(tmp_path):
+@pytest.mark.parametrize("timeout", [0, 3.0])
+def test_frontend_stops_after_complete_dump(tmp_path, timeout):
     path = _write(tmp_path, COUNTER)
     hang = "import time; time.sleep(30)\n"
-    timeout = 3.0
     model = read_model(_fake_pono(tmp_path, DUMP + "sys.stderr.flush()\n" + hang), path, timeout=timeout)
     (prop,) = model.properties
-    assert model.seconds < timeout
+    assert model.seconds < 3.0
     assert _equivalent(prop.hypothesis, COUNTER_P)
     system = read_transition_system(
         _fake_pono(tmp_path, STEP_DUMP + "print('(push 1)', flush=True)\n" + hang), path, timeout=timeout)
-    assert system.seconds < timeout
+    assert system.seconds < 3.0
     assert z3.is_true(system.init) and z3.is_true(system.step)
 
 
@@ -357,6 +358,36 @@ def test_pono_reads_usubo_as_unsigned_borrow(tmp_path):
     (prop,) = read_model("pono", path).properties
     x, y = z3.BitVecs("i_3 i_4", 6)
     assert _equivalent(prop.hypothesis, z3.ULT(x, y))
+
+
+def test_zero_frontend_timeout_disables_source_dump_and_probe_timeouts(tmp_path, monkeypatch):
+    path = _write(tmp_path, "1 sort bitvec 1\n2 sort bitvec 4\n3 input 2 x\n4 input 2 y\n"
+                            "5 usubo 1 3 4\n6 bad -5\n7 bad 5\n")
+    run = pono.subprocess.run
+    set_options = z3.Solver.set
+    source_timeouts, query_timeouts = [], []
+
+    def record_source_timeout(*args, **kwargs):
+        source_timeouts.append(kwargs["timeout"])
+        return run(*args, **kwargs)
+
+    def record_query_timeout(solver, *args, **kwargs):
+        query_timeouts.append(kwargs["timeout"])
+        return set_options(solver, *args, **kwargs)
+
+    def unexpected_timer(*args, **kwargs):
+        pytest.fail("an untimed Pono dump started a timer")
+
+    monkeypatch.setattr(pono.subprocess, "run", record_source_timeout)
+    monkeypatch.setattr(pono.threading, "Timer", unexpected_timer)
+    monkeypatch.setattr(z3.Solver, "set", record_query_timeout)
+    borrow, no_borrow = read_model("pono", path, timeout=0).properties
+    assert read_transition_system("pono", path, timeout=0).bad_ids == [6, 7]
+    assert source_timeouts == [None, None]
+    assert query_timeouts == [0, 0]
+    expected = z3.ULT(*z3.BitVecs("i_3 i_4", 4))
+    assert _equivalent(borrow.hypothesis, expected)
+    assert _equivalent(no_borrow.hypothesis, z3.Not(expected))
 
 
 def test_pono_checks_only_the_operators_in_the_model(tmp_path):

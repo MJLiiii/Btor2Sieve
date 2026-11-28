@@ -229,8 +229,10 @@ def test_missing_or_empty_corpus_is_rejected(tmp_path, exists):
     (["--jobs", "1", "--memory-limit-mib", str(1 << 40)], "memory"),
     (["--jobs", "100000", "--memory-limit-mib", "1"], "usable CPUs"),
     (["--memory-limit-mib", "0"], "--memory-limit-mib must be positive"),
-    (["--cpu-limit-s", "0"], "--cpu-limit-s must be positive"),
-    (["--wall-limit-s", "-1"], "--wall-limit-s must be positive"),
+    (["--cpu-limit-s", "-1"], "--cpu-limit-s must be nonnegative"),
+    (["--wall-limit-s", "-1"], "--wall-limit-s must be nonnegative"),
+    (["--timeout-ms", "-1"], "--timeout-ms must be nonnegative"),
+    (["--pono-timeout", "-1"], "--pono-timeout must be nonnegative"),
 ])
 def test_invalid_arguments_do_not_create_output(tmp_path, extra, message):
     (tmp_path / "one.btor2").write_text(MODEL)
@@ -248,7 +250,7 @@ def test_defaults_are_unlimited_with_4_gib_300_s_cpu_600_s_wall_and_automatic_jo
     args = module._parser().parse_args(["--out", "unused"])
     assert (args.memory_limit_mib, args.cpu_limit_s, args.wall_limit_s) == (4096, 300, 600)
     assert args.jobs == "auto"
-    assert (args.timeout_ms, args.budget_policy) == (1000, "unlimited")
+    assert (args.timeout_ms, args.pono_timeout, args.budget_policy) == (1000, 300, "unlimited")
 
 
 # --- Budget policies and recorded settings ------------------------------------------------
@@ -331,18 +333,28 @@ def test_method_defaults_policy_keeps_the_uncapped_extractor(tmp_path):
     assert run["search"]["coverage"] == "finite-cone"
 
 
-def test_resource_limits_and_usage_are_recorded(tmp_path):
+@pytest.mark.parametrize("cpu, wall, solver, pono", [
+    (60, 120, 1000, 300),
+    (0, 120, 1000, 300),
+    (60, 0, 1000, 300),
+    (0, 0, 0, 0),
+])
+def test_resource_limits_and_usage_are_recorded(tmp_path, cpu, wall, solver, pono):
     (tmp_path / "one.btor2").write_text(MODEL)
     output = tmp_path / "out"
-    result = evaluate(tmp_path, output, "--cpu-limit-s", "60", "--wall-limit-s", "120")
+    result = evaluate(tmp_path, output, "--cpu-limit-s", str(cpu), "--wall-limit-s", str(wall),
+                      "--timeout-ms", str(solver), "--pono-timeout", str(pono))
     assert result.returncode == 0, result.stderr
+    assert (f"{cpu} s CPU" if cpu else "unlimited CPU") in result.stdout
+    assert (f"{wall} s wall" if wall else "unlimited wall") in result.stdout
     evaluation, _, rows = load_results(output)
     run = evaluation["runs"]["implied"]
     settings = run["effective_settings"]
-    assert (settings["memory_limit_mib"], settings["cpu_limit_s"], settings["wall_limit_s"]) == (512, 60, 120)
+    assert (settings["memory_limit_mib"], settings["cpu_limit_s"], settings["wall_limit_s"]) == (512, cpu, wall)
+    assert (settings["timeout_ms"], settings["pono_timeout"], settings["replay_timeout_ms"]) == (solver, pono, 5000)
     assert run["outcomes"] == {"completed": 1}
     status = json.loads((output / RUN_DIRECTORY / "run-status.json").read_text())
-    assert status["limits"] == {"memory_limit_mib": 512, "cpu_limit_s": 60, "wall_limit_s": 120}
+    assert status["limits"] == {"memory_limit_mib": 512, "cpu_limit_s": cpu, "wall_limit_s": wall}
     assert {row["mode"] for row in rows} == {"implied"}
     assert all(row["outcome"] == "completed" and float(row["cpu_seconds"]) > 0
                and float(row["wall_seconds"]) > 0 and float(row["peak_memory_mib"]) > 1 for row in rows)

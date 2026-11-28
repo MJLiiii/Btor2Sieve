@@ -13,7 +13,7 @@ read for the property (its subterms; see ``vocabulary.py``):
 * Semantic facts (SMT-guided, assuming exactly P): for every word, its known
   bits (a mask) and its exact signed and unsigned minimum and maximum.
 
-The default profile is uncapped; every solver query still has a timeout.
+The default profile is uncapped and uses a per-query timeout unless set to zero.
 ``matched_budgets`` bounds the source selection, widths, proposals, and
 discovery queries. A completed search means the procedure finished without
 solver UNKNOWN; it never means all logical consequences were found.
@@ -66,8 +66,8 @@ class ImpliedDiscovery:
 
 def check_options(options: GenerationOptions) -> None:
     """Reject settings that would make a search meaningless."""
-    if options.timeout_ms <= 0:
-        raise ValueError("timeout_ms must be positive")
+    if options.timeout_ms < 0:
+        raise ValueError("timeout_ms must be nonnegative")
     if options.matched_budgets and any(
             getattr(options, name) is None or getattr(options, name) <= 0 for name in BUDGET_NAMES):
         raise ValueError("matched discovery budgets must be positive")
