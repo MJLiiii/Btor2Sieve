@@ -16,10 +16,12 @@ import sys
 from time import monotonic
 
 from btor2sieve.pono import pono_identity, sha256_file
-from scripts.full_suite_inputs import DEFAULT_MANIFEST, iter_models
+from scripts.full_suite_inputs import DEFAULT_MANIFEST, iter_fresh_models, iter_models
 from scripts.full_suite_summary import write_full_suite_summary
 from scripts.full_suite_trial import BASELINE_FIRST, BOUND, ENGINES, TIMEOUT_SECONDS, run_model
 
+# Installed by the process-pool initializer in each spawned worker.
+paired_progress = None
 
 def physical_cpus():
     """Choose at most one logical CPU per physical core allowed to this process."""
@@ -31,13 +33,15 @@ def physical_cpus():
     return list(cores.values())
 
 
-def pin_worker(cpu_queue):
+def pin_worker(cpu_queue, shared_progress):
     # Pono inherits this affinity. Both sides of a pair share a core, and only
     # one timed Pono command from this worker is in flight at any time.
     os.sched_setaffinity(0, {cpu_queue.get()})
+    global paired_progress
+    paired_progress = shared_progress
 
 
-def measure_model(entry, directory):
+def measure_model(entry, directory, timeout_seconds):
     key, path, report, status = entry
     directory.mkdir()
     target = directory / "trials.jsonl"
@@ -45,9 +49,15 @@ def measure_model(entry, directory):
     total = len(report["models"][0]["scopes"])
     rows_per_property = len(ENGINES) * len(BASELINE_FIRST)
     with target.open("x", buffering=1) as handle:
-        for index, row in enumerate(run_model(path, report, directory), 1):
+        for index, row in enumerate(run_model(path, report, directory, timeout_seconds=timeout_seconds), 1):
             row.update(model=key, extraction_status=status, cpu=cpu)
             print(json.dumps(row, allow_nan=False), file=handle)
+            with paired_progress.get_lock():
+                paired_progress.value += 1
+                done = paired_progress.value
+                if done == 1 or done % rows_per_property == 0:
+                    print("::orx::", json.dumps({"phase": "verification", "step": done,
+                          "m": {"trial_pairs": done}}), flush=True)
             if total > 1 and index % rows_per_property == 0:
                 print(f"Full-suite model {key}: {index // rows_per_property}/{total} properties", flush=True)
     return target
@@ -56,31 +66,50 @@ def measure_model(entry, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--benchmarks", type=Path, required=True)
-    parser.add_argument("--history", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--history", type=Path)
+    source.add_argument("--extraction", type=Path, help="new evaluation and per-model replay receipts")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--timeout", type=int, default=TIMEOUT_SECONDS,
+                        help="wall seconds per baseline or constrained Pono invocation")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be positive")
+    if args.timeout < 1:
+        parser.error("--timeout must be positive")
 
     start = monotonic()
-    models = list(iter_models(args.manifest, benchmark_root=args.benchmarks, history_root=args.history))
+    evidence_errors = {}
+    if args.extraction:
+        models = list(iter_fresh_models(args.manifest, benchmark_root=args.benchmarks,
+                                       extraction_root=args.extraction, evidence_errors=evidence_errors))
+    else:
+        models = list(iter_models(args.manifest, benchmark_root=args.benchmarks, history_root=args.history))
     properties = {key: [s["property_id"] for s in report["models"][0]["scopes"]]
                   for key, _, report, _ in models}
     cpu_ids = physical_cpus()[:args.workers]
-    settings = dict(engines=list(ENGINES), repetitions=len(BASELINE_FIRST), timeout_seconds=TIMEOUT_SECONDS,
+    settings = dict(engines=list(ENGINES), repetitions=len(BASELINE_FIRST), timeout_seconds=args.timeout,
                     bound=BOUND, baseline_first=list(BASELINE_FIRST))
     manifest = json.loads(args.manifest.read_text())
     protocol = dict(**settings, models=len(models), properties=sum(map(len, properties.values())),
                     extraction_status=dict(Counter(status for _, _, _, status in models)),
                     pinned_cpus=cpu_ids, timing="Pono invocation wall seconds, excluding extraction and BTOR2 staging",
                     manifest_sha256=sha256_file(args.manifest), pono=pono_identity("pono"),
-                    historical_extraction=str(args.history.resolve()), benchmark_root=str(args.benchmarks.resolve()),
+                    benchmark_root=str(args.benchmarks.resolve()),
                     run=os.environ.get("ORX_RUN_ID"), commit=os.environ.get("ORX_COMMIT"),
                     python=sys.version, platform=platform.platform(), z3_solver=version("z3-solver"))
+    if args.extraction:
+        receipt = args.extraction / "implied-constraints/run-status.json"
+        protocol.update(fresh_extraction=str(args.extraction.resolve()),
+                        extraction_status_sha256=sha256_file(receipt),
+                        evaluation_sha256=sha256_file(args.extraction / "evaluation.json"),
+                        evidence_errors=evidence_errors, cvc5=version("cvc5"))
+    else:
+        protocol["historical_extraction"] = str(args.history.resolve())
     archive = manifest["historical_extraction"]
-    if "run_status" in archive:
+    if args.history and "run_status" in archive:
         path = args.history / archive["run_status"]
         if sha256_file(path) != archive["run_status_sha256"]:
             raise ValueError(f"Historical extraction status changed: {path}")
@@ -104,9 +133,13 @@ def main():
         cpu_queue.put(cpu)
     measured = []
     completed_properties = 0
+    total_pairs = protocol["properties"] * len(ENGINES) * len(BASELINE_FIRST)
+    print("::orx::", json.dumps({"phase": "verification", "step": 0, "of": total_pairs, "unit": "pairs"}),
+          flush=True)
+    progress = context.Value("i", 0)
     with ProcessPoolExecutor(max_workers=len(cpu_ids), mp_context=context, initializer=pin_worker,
-                             initargs=(cpu_queue,)) as pool:
-        futures = {pool.submit(measure_model, entry, output / "models" / f"m{index:04d}"): entry[0]
+                             initargs=(cpu_queue, progress)) as pool:
+        futures = {pool.submit(measure_model, entry, output / "models" / f"m{index:04d}", args.timeout): entry[0]
                    for index, entry in work}
         with (output / "verification-trials.jsonl").open("x", buffering=1) as trials:
             for count, future in enumerate(as_completed(futures), 1):

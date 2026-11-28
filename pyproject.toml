@@ -20,6 +20,9 @@ btor2sieve = "btor2sieve.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"btor2sieve.web" = ["*.css", "*.js", "fonts/*.woff2", "fonts/LICENSE-*.txt"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

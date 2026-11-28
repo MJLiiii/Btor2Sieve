@@ -14,19 +14,21 @@
 { pkgs ? import <nixpkgs> { } }:
 
 let
-  # Official prebuilt HWMCC'25 binary from the stanford-centaur/pono GitHub
-  # release "hwmcc25" (2025-09-19, branch hwmcc25-dev). It is statically
-  # linked, so it needs no patching. v2.0.0 ships no binaries.
+  # Pono's official SV-COMP 2027 submission (tag svcomp27, commit 20b3aec0).
+  # The archive contains a portfolio launcher and the standalone SMT engine.
   pono = pkgs.stdenvNoCC.mkDerivation {
     pname = "pono";
-    version = "hwmcc25";
+    version = "2.0.0-253-g20b3aec0";
     src = pkgs.fetchurl {
-      url = "https://github.com/stanford-centaur/pono/releases/download/hwmcc25/pono";
-      hash = "sha256-Xlsm1utxilSNPbYtfeddZutdtb8bgaKK5UGAPcsU0+Y=";
+      url = "https://zenodo.org/records/24318466/files/pono-2.0.0-253-g20b3aec0.zip";
+      hash = "sha256-g7G6qRULyJS54nieWFmly7YqBG/0hYahIlbzYs6RMSE=";
     };
-    dontUnpack = true;
+    nativeBuildInputs = [ pkgs.unzip ];
+    dontStrip = true;
     installPhase = ''
-      install -Dm755 $src $out/bin/pono
+      install -Dm755 pono-bin "$out/bin/pono"
+      mkdir -p "$out/share/licenses/pono"
+      cp -r LICENSE LICENSES "$out/share/licenses/pono/"
     '';
     meta.platforms = [ "x86_64-linux" ];
   };

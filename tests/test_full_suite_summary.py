@@ -104,6 +104,13 @@ def test_rejects_missing_and_duplicate_rows_before_writing(tmp_path):
         summarize_full_suite(rows + [deepcopy(rows[0])], timeout_seconds=10, manifest={MODEL: [3]})
 
 
+def test_rejects_trial_timeout_that_differs_from_report_timeout():
+    rows = [trial(1, engine=engine) | {"timeout_seconds": 60} for engine in ENGINES]
+    rows[0]["timeout_seconds"] = 10
+    with pytest.raises(ValueError, match="Unexpected timeout 10.*Expected 60"):
+        summarize_full_suite(rows, timeout_seconds=60, repetitions=1, manifest={MODEL: [3]})
+
+
 def test_cav_split_sensitivity_uses_only_counterparts(tmp_path):
     multi = "cav18/2018/multi/arrays/pico-rv.btor2"
     split = "cav18/2018/single/arrays/pico-rv/pico-rv-b00.btor2"
@@ -116,7 +123,7 @@ def test_cav_split_sensitivity_uses_only_counterparts(tmp_path):
     inferred = summarize_full_suite(rows, timeout_seconds=20, manifest=manifest)
     assert inferred["cav_split_sensitivity"]["excluded_models"] == [split]
 
-    summary = write_full_suite_summary(rows, tmp_path, timeout_seconds=20, manifest=manifest, split_models={split})
+    summary = write_full_suite_summary(rows, tmp_path, timeout_seconds=60, manifest=manifest, split_models={split})
     reduced = summary["cav_split_sensitivity"]
     assert reduced["source"] == "manifest split metadata"
     assert reduced["removed_models"] == reduced["removed_properties"] == 1
@@ -126,6 +133,7 @@ def test_cav_split_sensitivity_uses_only_counterparts(tmp_path):
     assert reduced["engines"]["ind"]["all"]["pairs"] == 4
     assert json.loads((tmp_path / "full_suite_summary.json").read_text()) == summary
     report = (tmp_path / "full_suite_report.md").read_text()
-    assert "40 s (twice the timeout)" in report
+    assert "60 s timeout per Pono call" in report
+    assert "120 s (twice the timeout)" in report
     assert "removes 1 split counterparts covering 1 model-property cases and 8 paired trials" in report
     assert "[Summary data](full_suite_summary.json)" in report

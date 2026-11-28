@@ -46,7 +46,8 @@ def _record(expression, **fields):
     return {"model_id": "m", "property_id": 10, "status": "accepted", "expression": expression, **fields}
 
 
-def test_pairs_preserve_original_isolation_reuse_and_abba(tmp_path, monkeypatch):
+@pytest.mark.parametrize("timeout_kwargs, solver_timeout", [({}, 10), ({"timeout_seconds": 60}, 60)])
+def test_pairs_preserve_original_isolation_reuse_and_abba(tmp_path, monkeypatch, timeout_kwargs, solver_timeout):
     source, report, output = _input(tmp_path, [
         _record("(bvule s_4 #b01)", reuse_from="property:12"),
         _record("(= s_4 #b00)", syntactically_same_as_hypothesis=True),
@@ -58,18 +59,18 @@ def test_pairs_preserve_original_isolation_reuse_and_abba(tmp_path, monkeypatch)
     original_stage = trial._stage
 
     def fake_frontend(pono, path, *, timeout):
-        assert pono == "pono" and timeout == 10
+        assert pono == "pono" and timeout == solver_timeout
         assert path.read_bytes() == source.read_bytes()
         frontend_calls.append(path)
         value = z3.BitVec("s_4", 2)
-        return PonoModel(path, scan(MODEL), [Property(10, 0, value == 0), Property(12, 1, value == 1)], 0.01)
+        return PonoModel(path, scan(MODEL), [Property(10, 0, value == 0), Property(12, 1, value == 1)], 0.25)
 
     def stage(path, text):
         stages.append((path.stem, text))
         return original_stage(path, text)
 
     def fake_engine(pono, path, engine, bound, timeout):
-        assert pono == "pono" and bound == 1000 and timeout == 10
+        assert pono == "pono" and bound == 1000 and timeout == solver_timeout
         (bad,) = [line for line in scan(path.read_text()) if line.op == "bad"]
         engine_calls.append((bad.id, engine, path.stem))
         return PonoResult("unsat", 0.01, 0)
@@ -77,7 +78,7 @@ def test_pairs_preserve_original_isolation_reuse_and_abba(tmp_path, monkeypatch)
     monkeypatch.setattr(trial.verify, "read_model", fake_frontend)
     monkeypatch.setattr(trial, "_stage", stage)
     monkeypatch.setattr(trial.verify, "run_pono", fake_engine)
-    rows = list(trial.run_model(source, report, output))
+    rows = list(trial.run_model(source, report, output, **timeout_kwargs))
 
     orders = (("baseline", "constrained"), ("constrained", "baseline"),
               ("constrained", "baseline"), ("baseline", "constrained"))
@@ -97,7 +98,8 @@ def test_pairs_preserve_original_isolation_reuse_and_abba(tmp_path, monkeypatch)
     assert [r["repetition"] for r in rows] == [1, 2, 3, 4] * 4
     assert [r["baseline_first"] for r in rows] == [True, False, False, True] * 4
     assert [(r["constraints"], r["constraints_unsupported"]) for r in rows] == [(1, 1)] * 8 + [(0, 0)] * 8
-    assert all(r["consistent"] for r in rows)
+    assert all(r["consistent"] is True and r["timeout_seconds"] == solver_timeout for r in rows)
+    assert all(r["baseline"]["seconds"] == r["constrained"]["seconds"] == 0.01 for r in rows)
     assert not list(output.iterdir())
 
 
@@ -114,7 +116,7 @@ def test_empty_evidence_times_both_variants_without_frontend(tmp_path, monkeypat
     monkeypatch.setattr(trial.verify, "run_pono", fake_engine)
     rows = list(trial.run_model(source, report, output))
     assert len(rows) == 16
-    assert all(r["constraints"] == 0 and r["consistent"] for r in rows)
+    assert all(r["constraints"] == 0 and r["consistent"] is None for r in rows)
     assert all(r["baseline"]["verdict"] == "timeout" and r["baseline"]["seconds"] == 10.01 for r in rows)
     assert all(r["constrained"]["verdict"] == "unknown" and r["constrained"]["seconds"] == 0.01 for r in rows)
 
@@ -133,10 +135,12 @@ def test_evidence_preparation_failure_keeps_baselines_and_empty_pairs(tmp_path, 
     for row in rows:
         constrained = row["constrained"]
         if row["property_id"] == 10:
+            assert row["consistent"] is None
             assert (constrained["verdict"], constrained["stage"], constrained["seconds"]) == (
                 "error", "prep_error", None)
             assert "Pono did not parse" in constrained["detail"]
         else:
+            assert row["consistent"] is True
             assert (constrained["verdict"], constrained["stage"], constrained["seconds"]) == (
                 "unsat", "execution", 0.02)
 
@@ -145,13 +149,32 @@ def test_worker_rechecks_model_hash_even_for_empty_evidence(tmp_path, monkeypatc
     source, report, output = _input(tmp_path)
     source.write_text(MODEL.replace("10 bad -9 first", "10 bad 9 changed"))
     monkeypatch.setattr(trial.verify, "run_pono", lambda *args: pytest.fail("Source hash mismatch"))
-    rows = list(trial.run_model(source, report, output))
+    rows = list(trial.run_model(source, report, output, timeout_seconds=60))
     assert len(rows) == 16 and {r["property_id"] for r in rows} == {10, 12}
     for row in rows:
+        assert row["timeout_seconds"] == 60 and row["consistent"] is None
         for kind in ("baseline", "constrained"):
             outcome = row[kind]
             assert (outcome["verdict"], outcome["stage"], outcome["seconds"]) == ("error", "prep_error", None)
             assert "SHA-256" in outcome["detail"]
+
+
+def test_only_definite_disagreement_is_inconsistent(tmp_path, monkeypatch):
+    source, report, output = _input(tmp_path)
+
+    def fake_engine(pono, path, engine, bound, timeout):
+        return PonoResult("sat" if path.stem == "baseline" else "unsat", 0.01)
+
+    monkeypatch.setattr(trial.verify, "run_pono", fake_engine)
+    rows = list(trial.run_model(source, report, output))
+    assert all(row["consistent"] is False for row in rows)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), None])
+def test_rejects_invalid_timeout(tmp_path, timeout):
+    source, report, output = _input(tmp_path)
+    with pytest.raises(ValueError, match="Timeout must be positive and finite"):
+        list(trial.run_model(source, report, output, timeout_seconds=timeout))
 
 
 @pytest.mark.skipif(which("pono") is None, reason="Requires Pono from the project environment")

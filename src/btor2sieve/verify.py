@@ -76,7 +76,7 @@ def _resolve(entry: dict, report_root: Path) -> Path:
 
 def _property(model: _Model, model_id: str, property_id: int, accepted: list[dict],
               engines: list[str], bound: int, timeout: float, pono: str, output: Path,
-              keep_files: bool, log: Callable[[str], None], baseline_first: bool = True) -> list[dict]:
+              keep_files: bool, log: Callable[[str], None]) -> list[dict]:
     formulas, unsupported = [], 0
     for record in accepted:
         try:
@@ -86,21 +86,19 @@ def _property(model: _Model, model_id: str, property_id: int, accepted: list[dic
         except (EmitError, z3.Z3Exception):
             unsupported += 1
     files = {"baseline": model.file(property_id, []), "constrained": model.file(property_id, formulas)}
-    order = ("baseline", "constrained") if baseline_first else ("constrained", "baseline")
     rows = []
     for engine in engines:
         results, kept = {}, {}
-        for kind in order:
-            lines = files[kind]
+        for kind, lines in files.items():
             path = output / "btor2" / f"{model_id}-p{property_id}-{engine}-{kind}.btor2"
             path.write_text("\n".join(lines) + "\n")
             results[kind] = run_pono(pono, path, engine, bound, timeout)
             kept[kind] = path
         baseline, constrained = results["baseline"], results["constrained"]
-        consistent = not (baseline.verdict in DEFINITE and constrained.verdict in DEFINITE
-                          and baseline.verdict != constrained.verdict)
+        consistent = (baseline.verdict == constrained.verdict
+                      if baseline.verdict in DEFINITE and constrained.verdict in DEFINITE else None)
         # Keep the files on request, or as evidence of a disagreement or a Pono error.
-        keep = keep_files or not consistent or "error" in (baseline.verdict, constrained.verdict)
+        keep = keep_files or consistent is False or "error" in (baseline.verdict, constrained.verdict)
         for path in kept.values():
             if not keep:
                 path.unlink()
@@ -122,7 +120,6 @@ def _property(model: _Model, model_id: str, property_id: int, accepted: list[dic
 
 def run(input_path: Path, output: Path, *, pono: str = "pono", engines: list[str] | None = None,
         bound: int = 1000, timeout: float = 60.0, keep_files: bool = False,
-        baseline_first: bool = True,
         log: Callable[[str], None] = lambda message: None) -> tuple[dict, int]:
     """Run the baseline and constrained Pono checks for every property of a report."""
     engines = list(engines or ["ic3ia"])
@@ -140,7 +137,7 @@ def run(input_path: Path, output: Path, *, pono: str = "pono", engines: list[str
     (output / "btor2").mkdir()
 
     rows: list[dict] = []
-    errors: list[dict] = []
+    errors = [{**error, "stage": "extraction"} for error in data.get("errors", [])]
     start = perf_counter()
     for entry in data["models"]:
         try:
@@ -157,26 +154,22 @@ def run(input_path: Path, output: Path, *, pono: str = "pono", engines: list[str
                         and not r.get("syntactically_same_as_hypothesis")]
             try:
                 property_rows = _property(model, entry["id"], property_id, accepted, engines, bound,
-                                          timeout, identity["path"], output, keep_files, log,
-                                          baseline_first)
-                rows += property_rows
+                                          timeout, identity["path"], output, keep_files, log)
+                rows.extend(property_rows)
                 for row in property_rows:
-                    for kind in ("baseline", "constrained"):
-                        if row[kind] == "error":
+                    for side in ("baseline", "constrained"):
+                        if row[side] == "error":
                             errors.append({"model": entry["path"], "property_id": property_id,
-                                           "engine": row["engine"], "kind": kind,
-                                           "error": row[f"{kind}_detail"] or "Pono returned no verdict"})
+                                           "engine": row["engine"], "kind": side,
+                                           "error": row[f"{side}_detail"] or "Pono returned no verdict"})
             except (OSError, ValueError, z3.Z3Exception) as exc:
                 errors.append({"model": entry["path"], "property_id": property_id, "error": str(exc)})
 
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "source_report": str(report_path),
         "pono": identity,
-        "configuration": {"engines": engines, "bound": bound, "timeout_seconds": timeout,
-                          "baseline_first": baseline_first,
-                          "run_order": (["baseline", "constrained"] if baseline_first else
-                                        ["constrained", "baseline"])},
+        "configuration": {"engines": engines, "bound": bound, "timeout_seconds": timeout},
         "method": "baseline: original model with one bad; constrained: plus constraint (bad or C) "
                   "per accepted C, which removes no state, so verdicts must agree",
         "summary": summarize(rows, errors),
@@ -195,13 +188,11 @@ def summarize(rows: list[dict], errors: list[dict]) -> dict:
         "runs": len(rows),
         "baseline_solved": sum(r["baseline"] in DEFINITE for r in rows),
         "constrained_solved": sum(r["constrained"] in DEFINITE for r in rows),
-        "inconsistent": sum(not r["consistent"] for r in rows),
+        "inconsistent": sum(r["consistent"] is False for r in rows),
         "both_solved": len(both),
         "baseline_seconds_both_solved": sum(r["baseline_seconds"] for r in both),
         "constrained_seconds_both_solved": sum(r["constrained_seconds"] for r in both),
         "errors": len(errors),
-        **{f"{kind}_{verdict}": sum(r[kind] == verdict for r in rows)
-           for kind in ("baseline", "constrained") for verdict in ("error", "timeout", "unknown")},
     }
 
 
@@ -230,6 +221,6 @@ def format_summary(result: dict, output: Path) -> str:
                      f"{summary['baseline_seconds_both_solved']:.2f}s baseline vs "
                      f"{summary['constrained_seconds_both_solved']:.2f}s with constraints")
     if summary["errors"]:
-        lines.append(f"{summary['errors']} errors; see verify.json for details")
+        lines.append(f"{summary['errors']} errors (details in verify.json)")
     lines.append(f"Results: {output.resolve() / 'verify.json'}")
     return "\n".join(lines)

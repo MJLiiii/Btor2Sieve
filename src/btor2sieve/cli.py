@@ -46,7 +46,7 @@ def _parser() -> argparse.ArgumentParser:
         profile.add_argument("--matched-budgets", action="store_true",
                              help="enable candidate, source-term, width, and discovery-query budgets")
         profile.add_argument("--unlimited", action="store_true",
-                             help="extraction without candidate, source-term, width, or query caps")
+                             help="property-only extraction without candidate, source-term, width, or query caps")
         run.add_argument("--max-candidates", type=_positive,
                          help="per-scope proposal budget (default: 200; implied requires --matched-budgets)")
         run.add_argument("--max-terms", type=_positive,

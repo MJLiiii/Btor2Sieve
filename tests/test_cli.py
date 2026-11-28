@@ -58,6 +58,41 @@ def write(tmp_path, text, name="model.btor2"):
 
 # --- End-to-end workflows ---------------------------------------------------------
 
+@pytest.mark.parametrize("verdicts,code", [
+    (("error", "error"), 1), (("sat", "error"), 1), (("unknown", "timeout"), 0),
+])
+def test_verify_reports_inconclusive_pairs_and_engine_errors(tmp_path, monkeypatch, verdicts, code):
+    from btor2sieve import verify
+    from btor2sieve.pono import PonoResult
+
+    report, output = tmp_path / "report", tmp_path / "verified"
+    assert main(["extract", str(write(tmp_path, SMALL_RANGE)), "--out", str(report)]) == 0
+    results = iter(PonoResult(v, 0.1, detail="engine diagnostic" if v == "error" else None)
+                   for v in verdicts)
+    monkeypatch.setattr(verify, "run_pono", lambda *args: next(results))
+    assert main(["verify", str(report), "--out", str(output)]) == code
+    data = json.loads((output / "verify.json").read_text())
+    assert data["schema_version"] == 2
+    assert data["runs"][0]["consistent"] is None
+    assert data["summary"]["inconsistent"] == 0
+    sides = [side for side, verdict in zip(("baseline", "constrained"), verdicts) if verdict == "error"]
+    assert data["summary"]["errors"] == len(sides)
+    assert [e["kind"] for e in data["errors"]] == sides
+    for error in data["errors"]:
+        assert error["engine"] == "ic3ia" and error["property_id"] == 6
+        assert error["error"] == "engine diagnostic"
+    assert bool(list((output / "btor2").iterdir())) == bool(sides)
+
+
+def test_verify_fails_on_an_extraction_report_containing_only_errors(tmp_path):
+    report, output = tmp_path / "report", tmp_path / "verified"
+    assert main(["extract", str(write(tmp_path, "invalid\n")), "--out", str(report)]) == 1
+    assert main(["verify", str(report), "--out", str(output)]) == 1
+    data = json.loads((output / "verify.json").read_text())
+    assert data["runs"] == [] and data["summary"]["errors"] == 1
+    assert data["errors"][0]["stage"] == "extraction"
+
+
 def test_extract_reports_exact_counts_and_replayable_obligations(tmp_path):
     model = write(tmp_path, MODEL, "counter.btor2")
     out = tmp_path / "report"

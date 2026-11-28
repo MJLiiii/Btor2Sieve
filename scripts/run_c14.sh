@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Fixed local run recipe: isolated checkout/environment, pinned Python packages.
 set -euo pipefail
+echo '::orx:: {"phase":"setup","step":0,"of":1}'
 python -m pip install -r requirements-reproduce.txt
 python -m pip install --no-deps -e .
-destination="/home/mjli/.local/share/openresearch/files/btor2sieve/c14/studies/${ORX_RUN_ID:?run id is required}"
-project="/home/mjli/Projects/Btor2Sieve"
-exec python -m scripts.run_full_suite --benchmarks "$project/benchmarks" \
-    --history "$project/results/full-2026-11-11" --out "$destination"
+studies="/home/mjli/.local/share/openresearch/files/btor2sieve/c14/studies"
+exec python -u -m scripts.run_repaired_suite \
+  --benchmarks /home/mjli/Projects/Btor2Sieve/benchmarks \
+  --parent "$studies/c936edd6-3d5e-4ebd-ba36-b84d22e7d43f" \
+  --out "$studies/${ORX_RUN_ID:?run id is required}" --scratch "$PWD/rerun-output" --timeout 60

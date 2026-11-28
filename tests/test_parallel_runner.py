@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -21,18 +22,54 @@ behavior, pids = sys.argv[1:3]
 out = pathlib.Path(sys.argv[sys.argv.index("--out") + 1])
 (out / "obligations").mkdir(parents=True)
 (out / "obligations" / "m0000-00001.smt2").write_text("(check-sat)\\n")
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+if behavior == "nonconcurrent-memory":
+    hoard = bytearray(36 << 20)
+    del hoard
+child_code = "import time; time.sleep(60)"
+cpu_work = "import time\\nuntil = time.process_time() + {}\\nwhile time.process_time() < until: pass"
+if behavior in {"combined-memory", "nonconcurrent-memory"}:
+    child_code = "import time; hoard = bytearray(36 << 20); time.sleep(60)"
+elif behavior == "child-memory":
+    child_code = "import time; hoard = bytearray(128 << 20); time.sleep(60)"
+elif behavior == "final-child-memory":
+    child_code = "hoard = bytearray(128 << 20)"
+elif behavior == "child-cpu":
+    child_code = "while True: pass"
+elif behavior == "waited-cpu":
+    child_code = cpu_work.format(0.65)
+elif behavior == "final-child-cpu":
+    child_code = cpu_work.format(1.2)
+child = subprocess.Popen([sys.executable, "-c", child_code])
 pathlib.Path(pids).write_text(f"{os.getpid()} {child.pid}")
 if behavior == "memory":
     hoard = bytearray(256 << 20)
     time.sleep(60)
+elif behavior == "combined-memory":
+    hoard = bytearray(36 << 20)
+    time.sleep(60)
+elif behavior == "nonconcurrent-memory":
+    time.sleep(0.5)
+elif behavior == "final-memory":
+    hoard = bytearray(128 << 20)
+elif behavior in {"final-child-memory", "final-child-cpu"}:
+    sys.exit(child.wait())
+elif behavior == "final-cpu":
+    exec(cpu_work.format(1.2))
+elif behavior == "final-wall":
+    time.sleep(1.2)
+elif behavior == "waited-cpu":
+    child.wait()
+    subprocess.run([sys.executable, "-c", child_code], check=True)
+    time.sleep(60)
 elif behavior == "cpu":
     while True:
         pass
-elif behavior == "wall":
+elif behavior in {"wall", "child-memory", "child-cpu", "setup-failure"}:
     time.sleep(60)
 elif behavior == "killed":
     os.kill(os.getpid(), 9)
+elif behavior == "failed":
+    sys.exit(2)
 """
 
 
@@ -46,7 +83,7 @@ def runner():
 
 def options(**changes):
     """The evaluate.py arguments that run_parallel reads."""
-    values = dict(jobs=1, scopes="property", timeout_ms=1000, skip_cvc5=True,
+    values = dict(jobs=1, scopes="property", timeout_ms=1000, pono_timeout=300, skip_cvc5=True,
                   budget_policy="unlimited", memory_limit_mib=512, cpu_limit_s=30, wall_limit_s=30)
     return SimpleNamespace(**{**values, **changes})
 
@@ -59,10 +96,18 @@ def alive(pid):
         return False
 
 
+def assert_stopped(pids):
+    deadline = time.monotonic() + 3
+    while any(alive(pid) for pid in pids):
+        assert time.monotonic() < deadline, f"surviving workers or descendants: {pids}"
+        time.sleep(0.02)
+
+
 # --- Resource limits ---------------------------------------------------------------
 
-def run_with_worker(tmp_path, monkeypatch, behavior, method="implied", **limits):
-    module = runner()
+def run_with_worker(tmp_path, monkeypatch, behavior, *, module=None, **limits):
+    if module is None:
+        module = runner()
     model = tmp_path / "one.btor2"
     model.write_text(MODEL)
     worker = tmp_path / "worker.py"
@@ -78,20 +123,23 @@ def run_with_worker(tmp_path, monkeypatch, behavior, method="implied", **limits)
         return real_popen(command, **kwargs)
 
     monkeypatch.setattr(module.subprocess, "Popen", launch)
-    out = tmp_path / f"evaluation/{method}-constraints"
+    out = tmp_path / "evaluation/implied-constraints"
     begin = time.monotonic()
-    result = module.run_parallel(options(**limits), [str(model)], out, method=method)
+    result = module.run_parallel(options(**limits), [str(model)], out)
     return result, out, launched, [int(pid) for pid in pids.read_text().split()], time.monotonic() - begin
 
 
-@pytest.mark.parametrize("method", ["implied", "induction"])
 @pytest.mark.parametrize("behavior, limits, outcome", [
     ("memory", {"memory_limit_mib": 64}, "memory-limit"),
+    ("child-memory", {"memory_limit_mib": 64}, "memory-limit"),
+    ("combined-memory", {"memory_limit_mib": 64}, "memory-limit"),
     ("cpu", {"cpu_limit_s": 1}, "cpu-limit"),
+    ("child-cpu", {"cpu_limit_s": 1}, "cpu-limit"),
+    ("waited-cpu", {"cpu_limit_s": 1}, "cpu-limit"),
     ("wall", {"wall_limit_s": 1}, "wall-limit"),
 ])
-def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkeypatch, behavior, limits, outcome, method):
-    (run, rows, failed), out, launched, pids, seconds = run_with_worker(tmp_path, monkeypatch, behavior, method=method, **limits)
+def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkeypatch, behavior, limits, outcome):
+    (run, rows, failed), out, launched, pids, seconds = run_with_worker(tmp_path, monkeypatch, behavior, **limits)
     assert seconds < 20
     assert failed and run["status"] == "failed"
     assert run["outcomes"] == {outcome: 1}
@@ -101,14 +149,14 @@ def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkey
     assert receipt["status"] == outcome
     usage = receipt["resources"]
     assert usage["exceeded"] == outcome
-    if behavior == "memory":
+    if outcome == "memory-limit":
         assert usage["peak_memory_bytes"] > 64 << 20
-    elif behavior == "cpu":
+    elif outcome == "cpu-limit":
         assert 1 <= usage["cpu_seconds"] < 2.5
     else:
         assert usage["wall_seconds"] >= 1 and usage["cpu_seconds"] < 1
     # The whole process group is gone, and nothing was replayed.
-    assert not any(alive(pid) for pid in pids)
+    assert_stopped(pids)
     assert not any(command[3] == "replay" for command in launched)
     directory = out / "models/m0000"
     assert receipt["discarded_obligations"] == 1
@@ -124,14 +172,124 @@ def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkey
     assert outcome in (out / "report.html").read_text()
 
 
-def test_external_sigkill_below_limits_remains_a_failure(tmp_path, monkeypatch):
-    (run, rows, failed), out, launched, pids, _ = run_with_worker(tmp_path, monkeypatch, "killed")
+@pytest.mark.parametrize("behavior, limits, outcome, metric, threshold", [
+    ("final-memory", {"memory_limit_mib": 64}, "memory-limit", "peak_memory_bytes", 64 << 20),
+    ("final-child-memory", {"memory_limit_mib": 64}, "memory-limit", "peak_memory_bytes", 64 << 20),
+    ("final-cpu", {"cpu_limit_s": 1}, "cpu-limit", "cpu_seconds", 1),
+    ("final-child-cpu", {"cpu_limit_s": 1}, "cpu-limit", "cpu_seconds", 1),
+])
+def test_wait4_can_detect_a_limit_after_successful_exit(
+        tmp_path, monkeypatch, behavior, limits, outcome, metric, threshold):
+    module = runner()
+    monkeypatch.setattr(module, "_sample", lambda pgid, groups: (0, 0))
+    (run, _, failed), out, launched, pids, _ = run_with_worker(
+        tmp_path, monkeypatch, behavior, module=module, **limits)
+    receipt = json.loads((out / "run-status.json").read_text())["models"][0]
+    assert failed and run["outcomes"] == {outcome: 1}
+    assert receipt["status"] == outcome and receipt["returncode"] == 0
+    assert receipt["resources"][metric] > threshold
+    assert receipt["discarded_obligations"] == 1
+    assert all(command[3] != "replay" for command in launched)
+    assert_stopped(pids)
+
+
+def test_worker_cleanup_does_not_count_against_wall_limit(tmp_path, monkeypatch):
+    module = runner()
+    reap = module._stop_and_reap
+
+    def reap_slowly(process):
+        usage = reap(process)
+        time.sleep(1.1)
+        return usage
+
+    monkeypatch.setattr(module, "_stop_and_reap", reap_slowly)
+    (_, _, _), out, _, pids, seconds = run_with_worker(
+        tmp_path, monkeypatch, "failed", module=module, wall_limit_s=1)
+    receipt = json.loads((out / "run-status.json").read_text())["models"][0]
+    assert seconds > 1
+    assert receipt["resources"]["wall_seconds"] < 1
+    assert receipt["resources"]["exceeded"] is None
+    assert_stopped(pids)
+
+
+def test_wall_limit_is_rechecked_when_worker_exits_between_polls(tmp_path, monkeypatch):
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except (AttributeError, OSError):
+        pytest.skip("pidfd is unavailable")
+    module = runner()
+    select_ready = module.select.select
+
+    def delayed_poll(readable, writable, exceptional, timeout):
+        return select_ready(readable, writable, exceptional, 5)
+
+    monkeypatch.setattr(module.select, "select", delayed_poll)
+    (run, _, failed), out, _, pids, _ = run_with_worker(
+        tmp_path, monkeypatch, "final-wall", module=module, wall_limit_s=1)
+    receipt = json.loads((out / "run-status.json").read_text())["models"][0]
+    assert failed and run["outcomes"] == {"wall-limit": 1}
+    assert receipt["returncode"] == 0 and receipt["resources"]["wall_seconds"] >= 1
+    assert_stopped(pids)
+
+
+def test_memory_peaks_at_different_times_are_not_added(tmp_path):
+    # An extraction's wait4 peak includes fork/exec startup, so run the
+    # supervisor in a fresh interpreter independent of pytest's memory use.
+    controller = f"""import sys
+from pathlib import Path
+from pytest import MonkeyPatch
+sys.path.insert(0, {str(ROOT / 'tests')!r})
+from test_parallel_runner import assert_stopped, run_with_worker
+with MonkeyPatch.context() as monkeypatch:
+    _, _, _, pids, _ = run_with_worker(Path({str(tmp_path)!r}), monkeypatch,
+                                      'nonconcurrent-memory', memory_limit_mib=64)
+    assert_stopped(pids)
+"""
+    result = subprocess.run([sys.executable, "-c", controller], text=True, capture_output=True, timeout=10,
+                            env=dict(os.environ, PYTHONPATH=str(ROOT / "src")))
+    assert result.returncode == 0, result.stdout + result.stderr
+    status = tmp_path / "evaluation/implied-constraints/run-status.json"
+    receipt = json.loads(status.read_text())["models"][0]
+    assert receipt["returncode"] == 0
+    assert receipt["resources"]["exceeded"] is None
+    assert 36 << 20 < receipt["resources"]["peak_memory_bytes"] <= 64 << 20
+
+
+@pytest.mark.parametrize("behavior, code", [("killed", -signal.SIGKILL), ("failed", 2)])
+def test_abnormal_exit_below_limits_cleans_only_worker_group(tmp_path, monkeypatch, behavior, code):
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                          start_new_session=True) as unrelated:
+        try:
+            (run, _, failed), out, _, pids, _ = run_with_worker(tmp_path, monkeypatch, behavior)
+            assert_stopped(pids)
+            assert unrelated.poll() is None
+        finally:
+            unrelated.terminate()
     assert failed and run["status"] == "failed"
     receipt = json.loads((out / "run-status.json").read_text())["models"][0]
-    assert receipt["status"] == "failed" and receipt["returncode"] == -9
+    assert receipt["status"] == "failed" and receipt["returncode"] == code
     assert receipt["resources"]["exceeded"] is None
     assert run["resource_limits"] == []
     assert any("Cannot read extraction report" in error["error"] for error in run["errors"])
+
+
+def test_limit_setup_failure_cleans_worker_group(tmp_path, monkeypatch):
+    def reject_limits(pid, kind, limits):
+        deadline = time.monotonic() + 3
+        pids = tmp_path / "pids"
+        while not pids.exists() or len(pids.read_text().split()) != 2:
+            assert time.monotonic() < deadline, "worker did not start a descendant"
+            time.sleep(0.02)
+        raise PermissionError("prlimit denied")
+
+    monkeypatch.setattr(resource, "prlimit", reject_limits)
+    (run, _, failed), out, launched, pids, _ = run_with_worker(tmp_path, monkeypatch, "setup-failure")
+    receipt = json.loads((out / "run-status.json").read_text())["models"][0]
+    assert failed and run["outcomes"] == {"failed": 1}
+    assert receipt["error"] == "Worker failed: PermissionError: prlimit denied"
+    assert run["resource_limits"] == []
+    assert all(command[3] != "replay" for command in launched)
+    assert_stopped(pids)
 
 
 def test_completed_extraction_records_exact_usage_and_replays(tmp_path, monkeypatch):
@@ -183,6 +341,10 @@ def test_failed_replay_is_visible_and_does_not_erase_extraction(tmp_path, monkey
     status = json.loads((out / "run-status.json").read_text())
     assert status["status"] == "failed"
     assert status["models"][0]["status"] == "failed"
+    document = (out / "report.html").read_text()
+    assert "z3: Failed" in document
+    # HTML uses the validated verdict even when the worker itself exited zero.
+    assert status["models"][0]["replay"]["z3"]["returncode"] == (1 if failure == "returncode" else 0)
 
 
 @pytest.mark.parametrize("stubborn, stop_signal", [(False, signal.SIGINT), (True, signal.SIGINT),
@@ -296,49 +458,3 @@ parallel_evaluate._Aggregate.add = stop
     assert completed.returncode == (1 if failure == "replay-failure" else 130)
     assert json.loads((output / "run-status.json").read_text())["status"] == expected
     assert json.loads((output / "implied-constraints/run-status.json").read_text())["status"] == expected
-
-
-@pytest.mark.parametrize("method, scope", [("implied", "property"), ("induction", "model")])
-def test_command_selects_method_scope_and_reuse(tmp_path, method, scope):
-    module = runner()
-    command = module._command(options(scopes="property,model"), "one.btor2", tmp_path, method)
-    assert command[command.index("--method") + 1] == method
-    assert command[command.index("--scopes") + 1] == scope
-    assert ("--reuse" in command) is (method == "implied")
-    assert ("--max-reuse" in command) is (method == "implied")
-    assert "--unlimited" in command
-
-
-@pytest.mark.parametrize("failed_backend", [None, "z3", "cvc5"])
-def test_induction_replays_both_backends_independently(tmp_path, monkeypatch, failed_backend):
-    module = runner()
-    model = tmp_path / "one.btor2"
-    model.write_text("1 sort bitvec 1\n2 zero 1\n3 state 1 flag\n4 init 1 3 2\n5 next 1 3 3\n6 bad 3\n")
-    monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
-    original = module.subprocess.Popen
-    launched = []
-
-    def launch(command, **kwargs):
-        launched.append(command)
-        if command[3] == "replay" and command[command.index("--backend") + 1] == failed_backend:
-            command = [sys.executable, "-c", "raise SystemExit(1)"]
-        return original(command, **kwargs)
-
-    monkeypatch.setattr(module.subprocess, "Popen", launch)
-    out = tmp_path / "induction-constraints"
-    run, rows, failed = module.run_parallel(options(skip_cvc5=False), [str(model)], out, method="induction")
-    assert failed is (failed_backend is not None)
-    assert run["method"] == "induction"
-    assert run["workflow"] == "model-induction-v1"
-    assert rows[0]["scope"] == "model"
-    assert [command[command.index("--backend") + 1] for command in launched if command[3] == "replay"] == ["z3", "cvc5"]
-    for backend in ("z3", "cvc5"):
-        result = run["replay"][backend]
-        if backend == failed_backend:
-            assert result["returncode"] == 1
-            continue
-        assert result["returncode"] == 0
-        replay = json.loads((out / f"replay-{backend}.json").read_text())
-        kinds = {check["kind"] for check in replay["checks"]}
-        assert kinds == {"initiation", "consecution", "hypothesis"}
-        assert result["checked"] == 2 * run["counts"]["accepted"] + 2

@@ -61,7 +61,7 @@ def _coverage_keys(trials, properties, engines, repetitions):
     return len(expected)
 
 
-def _collect_trials(rows, manifest, engines, repetitions):
+def _collect_trials(rows, manifest, engines, repetitions, timeout_seconds):
     trials = {}
     observed_properties = defaultdict(set)
     for row in rows:
@@ -71,6 +71,8 @@ def _collect_trials(rows, manifest, engines, repetitions):
             raise ValueError(f"Invalid trial key {key!r}")
         if key in trials:
             raise ValueError(f"Duplicate trial key {key!r}")
+        if "timeout_seconds" in row and row["timeout_seconds"] != timeout_seconds:
+            raise ValueError(f"Unexpected timeout {row['timeout_seconds']!r} in {key!r}. Expected {timeout_seconds!r}")
         constraints = row.get("constraints", row.get("constraint_count"))
         status = row["extraction_status"]
         if type(constraints) is not int or constraints < 0:
@@ -216,10 +218,10 @@ def summarize_full_suite(
         raise ValueError("Repetitions must be a positive integer")
     if not engines or len(set(engines)) != len(engines):
         raise ValueError("Expected a nonempty list of unique engines")
-    if not isfinite(2 * timeout_seconds) or timeout_seconds <= 0:
+    if type(timeout_seconds) not in (int, float) or timeout_seconds <= 0 or not isfinite(2 * timeout_seconds):
         raise ValueError("Timeout must be positive and finite with a finite PAR-2 penalty")
 
-    grouped, properties, expected_rows = _collect_trials(rows, manifest, engines, repetitions)
+    grouped, properties, expected_rows = _collect_trials(rows, manifest, engines, repetitions, timeout_seconds)
     pairs = [_pair_metrics(key, trials, 2 * timeout_seconds) for key, trials in grouped.items()]
     conflicts = _definite_verdict_conflicts(pairs)
     splits = _infer_cav_splits(properties) if split_models is None else set(split_models)
