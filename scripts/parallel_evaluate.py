@@ -19,7 +19,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, timezone
-import html
 import json
 import os
 from pathlib import Path
@@ -33,7 +32,8 @@ import threading
 import time
 from time import perf_counter
 
-from btor2sieve.reporting import CONSTRAINT_FIELDS, FAMILY_FIELDS, SUMMARY_FIELDS, family_rows
+from btor2sieve.reporting import CONSTRAINT_FIELDS, FAMILY_FIELDS, SUMMARY_FIELDS, family_rows, render_html
+from btor2sieve.web.parallel import render_parallel_index
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -212,6 +212,9 @@ class _Aggregate:
                     "resource_limits": []}
         self.rows, self.links = [], []
         self.searches = []
+        # Presentation only: process exit codes can disagree with parsed replay
+        # evidence. Keep validated per-model results without changing receipts.
+        self.replay_results = {}
 
     def append(self, key, row):
         if self.lengths[key]:
@@ -341,6 +344,7 @@ class _Aggregate:
                     code = code or 1
                 if code:
                     receipt["status"] = "failed"
+                self.replay_results.setdefault(receipt["id"], {})[backend] = {"returncode": code}
                 result["returncode"] |= int(bool(code))
         with (self.out / f"replay-{backend}.json").open("w") as stream:
             stream.write(json.dumps(result)[:-1] + ', "checks": [')
@@ -394,30 +398,45 @@ class _Aggregate:
         for key in self.parts:
             (self.out / f".{key}.json.part").unlink()
         self._write_index(wall_seconds)
+        self._refresh_model_reports()
         return self.run, self.rows, failed
 
     def _write_index(self, wall_seconds):
         """A small top-level report.html linking to each model's own report."""
-        def item(row):
-            label = html.escape(row["path"])
-            if (self.out / "models" / row["id"] / "report.html").is_file():
-                label = f'<a href="models/{row["id"]}/report.html">{label}</a>'
-            return f'<li>{label} ({html.escape(row["status"])})</li>'
+        links = {receipt["id"]: f'models/{receipt["id"]}/report.html'
+                 for receipt in self.links
+                 if (self.out / "models" / receipt["id"] / "report.html").is_file()}
+        receipts = [{**receipt, "replay": {
+            **receipt.get("replay", {}), **self.replay_results.get(receipt["id"], {})}}
+            for receipt in self.links]
+        (self.out / "report.html").write_text(render_parallel_index(
+            {**self.run, "parallel_wall_seconds": wall_seconds}, self.rows, receipts, self.limits, links,
+            run_name=self.out.parent.name))
 
-        links = "".join(item(row) for row in self.links)
-        outcomes = " · ".join(f"{count} {html.escape(name)}" for name, count in sorted(self.run["outcomes"].items()))
-        (self.out / "report.html").write_text(
-            '<!doctype html><html lang="en"><meta charset="utf-8"><title>Btor2Sieve parallel report</title>'
-            '<h1>Btor2Sieve parallel report</h1>'
-            f'<p>{html.escape(self.run["status"])} · {self.run["models"]} models · '
-            f'{self.run["candidates"]} candidates · {wall_seconds:.2f}s parallel wall time</p>'
-            f'<p>Limits per benchmark: {self.limits["memory_limit_mib"]} MiB memory · '
-            f'{self.limits["cpu_limit_s"]} s CPU · {self.limits["wall_limit_s"]} s wall. '
-            f'Outcomes: {outcomes}</p>'
-            '<p><a href="results.json">Full JSON evidence</a> · <a href="summary.csv">Summary CSV</a> · '
-            '<a href="families.csv">Family CSV</a> · <a href="constraints.csv">Constraint CSV</a> · '
-            '<a href="run-status.json">Execution status</a></p>'
-            '<p>Model reports retain complete constraint details and SMT evidence.</p><ul>' + links + '</ul></html>')
+    def _refresh_model_reports(self):
+        """Add navigation only once the benchmark overview is available.
+
+        Read original child JSON one model at a time. The in-memory aggregation
+        remaps obligation paths for the top-level evidence and cannot be used
+        to render a page inside that child's directory.
+        """
+        if not (self.out / "report.html").is_file():
+            return
+        for receipt in self.links:
+            directory = self.out / "models" / receipt["id"]
+            destination = directory / "report.html"
+            if not destination.is_file():
+                continue
+            try:
+                report = json.loads((directory / "results.json").read_text())
+                document = render_html(
+                    report, parent_report=f'../../report.html#model-{receipt["id"]}',
+                    run_name=self.out.parent.name)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                # Malformed/missing worker output already has an execution
+                # outcome. Preserve its available page and evidence.
+                continue
+            destination.write_text(document)
 
 
 def _interrupt(signum, frame):

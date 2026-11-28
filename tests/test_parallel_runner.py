@@ -182,6 +182,10 @@ def test_failed_replay_is_visible_and_does_not_erase_extraction(tmp_path, monkey
     status = json.loads((out / "run-status.json").read_text())
     assert status["status"] == "failed"
     assert status["models"][0]["status"] == "failed"
+    document = (out / "report.html").read_text()
+    assert "z3: Failed" in document
+    # HTML uses the validated verdict even when the worker itself exited zero.
+    assert status["models"][0]["replay"]["z3"]["returncode"] == (1 if failure == "returncode" else 0)
 
 
 @pytest.mark.parametrize("stubborn, stop_signal", [(False, signal.SIGINT), (True, signal.SIGINT),
