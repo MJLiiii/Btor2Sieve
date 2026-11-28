@@ -227,3 +227,73 @@ def test_invalid_successful_result_is_penalized(tmp_path, field, value):
     assert summary["errors"] == 1
     assert summary["issues"][0]["code"] == "invalid_result"
     assert summary["overall"]["constrained"]["par2_seconds"] == 20
+
+
+ABBA = (True, False, False, True)
+
+
+def timeout_result(seconds=TIMEOUT):
+    return dict(verdict="timeout", seconds=seconds, phase="solving", stage="execution",
+                detail="Exceeded the deadline", returncode=None)
+
+
+def skipped_trial(rep, *, prop=3, engine="ic3ia"):
+    side = dict(verdict="timeout", seconds=None, returncode=None, detail="Not run",
+                stage="skipped", phase=None)
+    return dict(model=MODEL, property_id=prop, engine=engine, repetition=rep, input_sha256=f"{prop:064x}",
+                baseline_first=ABBA[rep - 1], bound=BOUND, timeout_seconds=TIMEOUT,
+                skipped={"reason": "paired_timeout", "source_repetition": 1},
+                baseline=dict(side), constrained=dict(side, evidence=None))
+
+
+def abba_trial(rep, **kwargs):
+    return dict(trial(1, **kwargs), repetition=rep, baseline_first=ABBA[rep - 1])
+
+
+def test_skipped_repetitions_after_paired_timeout_count_as_timeouts(tmp_path):
+    rows = [abba_trial(1, baseline=timeout_result(), constrained=timeout_result()),
+            *(skipped_trial(rep) for rep in (2, 3, 4))]
+    summary = write_summary(
+        rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
+        timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1)
+    assert summary["errors"] == 0
+    assert summary["skip_after_paired_timeout_in_repetition"] == 1
+    for side in ("baseline", "constrained"):
+        metrics = summary["overall"][side]
+        assert metrics["outcomes"]["timeout"] == 4
+        assert metrics["inferred_timeouts"] == 3
+        assert metrics["par2_seconds"] == 2 * TIMEOUT
+        assert metrics["tool_timing"]["samples"] == 1
+        assert {"outcome": "timeout", "stage": "skipped", "phase": "unrecorded", "trials": 3} in \
+            metrics["limits_and_failures"]
+    assert "are not run" in (tmp_path / "end_to_end_report.md").read_text()
+
+
+@pytest.mark.parametrize("source", [
+    dict(baseline=timeout_result()),                      # constrained solved in repetition 1
+    dict(constrained=timeout_result()),                   # baseline solved in repetition 1
+])
+def test_skip_requires_both_sides_to_time_out_in_source(tmp_path, source):
+    rows = [abba_trial(1, **source), *(skipped_trial(rep) for rep in (2, 3, 4))]
+    summary = write_summary(rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
+                            timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1)
+    assert [issue["code"] for issue in summary["issues"]] == ["invalid_skip"] * 3
+    assert summary["overall"]["baseline"]["outcomes"]["invalid"] == 3
+
+
+def test_skipped_records_are_rejected_without_a_skip_policy(tmp_path):
+    rows = [abba_trial(1, baseline=timeout_result(), constrained=timeout_result()),
+            *(skipped_trial(rep) for rep in (2, 3, 4))]
+    summary = write_summary(rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
+                            timeout_seconds=TIMEOUT, bound=BOUND)
+    assert [issue["code"] for issue in summary["issues"]] == ["invalid_skip"] * 3
+
+
+def test_skipped_record_with_timing_is_invalid(tmp_path):
+    bad = skipped_trial(2)
+    bad["baseline"]["seconds"] = 1.0
+    rows = [abba_trial(1, baseline=timeout_result(), constrained=timeout_result()), bad,
+            skipped_trial(3), skipped_trial(4)]
+    summary = write_summary(rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
+                            timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1)
+    assert [issue["code"] for issue in summary["issues"]] == ["invalid_skip"]

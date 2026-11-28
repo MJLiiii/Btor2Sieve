@@ -41,3 +41,54 @@ def test_end_to_end_single_property_inputs_and_receipts(tmp_path):
         assert evidence["property_id"] == property_id
         assert all(evidence["replay"][s]["status"] == "passed" for s in ("z3", "cvc5"))
         assert (Path(row["constrained"]["evidence_directory"]) / "results.json").is_file()
+
+
+
+def _side(verdict):
+    if verdict == "timeout":
+        return dict(verdict="timeout", seconds=3600.0, returncode=None, detail="deadline",
+                    stage="execution", phase="solving")
+    return dict(verdict=verdict, seconds=1.0, returncode=0, detail=None, stage="execution", phase="solving")
+
+
+def _run_case(tmp_path, monkeypatch, outcomes):
+    """Run measure_case with a fake measure; outcomes maps engine -> (baseline, constrained)."""
+    import multiprocessing
+    from scripts import run_end_to_end, run_full_suite
+
+    calls = []
+
+    def fake_measure(case, engine, repetition, baseline_first, pono, timeout, workspace):
+        calls.append((engine, repetition))
+        baseline, constrained = outcomes[engine]
+        return dict(model=case.model, property_id=case.property_id, input_sha256=case.digest,
+                    engine=engine, repetition=repetition, baseline_first=baseline_first,
+                    timeout_seconds=timeout, bound=run_end_to_end.BOUND, cpu=0,
+                    baseline=_side(baseline), constrained=dict(_side(constrained), evidence=None))
+
+    monkeypatch.setattr(run_end_to_end, "measure", fake_measure)
+    monkeypatch.setattr(run_full_suite, "paired_progress", multiprocessing.Value("i", 0))
+    case = run_end_to_end.Case("m.btor2", 3, tmp_path / "bad-3.btor2", "a" * 64)
+    trial_file = run_end_to_end.measure_case(case, tmp_path / "case", tmp_path, "pono", 3600)
+    rows = [json.loads(line) for line in trial_file.read_text().splitlines()]
+    return calls, rows, run_full_suite.paired_progress.value
+
+
+def test_paired_timeout_in_first_repetition_skips_later_repetitions(tmp_path, monkeypatch):
+    calls, rows, progress = _run_case(tmp_path, monkeypatch,
+                                      {"ic3ia": ("timeout", "timeout"), "ind": ("sat", "sat")})
+    assert calls == [("ic3ia", 1), *(("ind", rep) for rep in (1, 2, 3, 4))]
+    assert progress == len(rows) == 8
+    skipped = [row for row in rows if "skipped" in row]
+    assert [(row["engine"], row["repetition"]) for row in skipped] == [("ic3ia", 2), ("ic3ia", 3), ("ic3ia", 4)]
+    assert [row["baseline_first"] for row in skipped] == [False, False, True]
+    for row in skipped:
+        assert row["skipped"] == {"reason": "paired_timeout", "source_repetition": 1}
+        assert row["baseline"]["stage"] == row["constrained"]["stage"] == "skipped"
+        assert row["baseline"]["seconds"] is None and row["constrained"]["evidence"] is None
+
+
+def test_one_sided_timeout_runs_every_repetition(tmp_path, monkeypatch):
+    calls, rows, _ = _run_case(tmp_path, monkeypatch,
+                               {"ic3ia": ("timeout", "sat"), "ind": ("unsat", "timeout")})
+    assert len(calls) == len(rows) == 8 and not any("skipped" in row for row in rows)

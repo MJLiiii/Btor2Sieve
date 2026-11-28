@@ -33,6 +33,10 @@ class Result:
     stage: str | None = None
     phase: str | None = None
     late_verdict: str | None = None
+    inferred: bool = False
+
+
+INFERRED_TIMEOUT = Result("timeout", stage="skipped", inferred=True)
 
 
 def _seconds(value):
@@ -183,7 +187,35 @@ def _read_result(row, key, side, timeout_seconds, issues):
     return result
 
 
-def _collect(rows, expected, order, timeout_seconds, bound, issues):
+def _skipped_result(row, key, skip_source, issues):
+    """Accept a repetition recorded as not run after a paired timeout in ``skip_source``."""
+    context = _key_details(key)
+    marker = {"reason": "paired_timeout", "source_repetition": skip_source}
+    sides = [row.get(side) for side in SIDES]
+    if (skip_source is None or row.get("skipped") != marker or key[3] <= skip_source
+            or any(not isinstance(raw, Mapping) or raw.get("verdict") != "timeout"
+                   or raw.get("stage") != "skipped" or raw.get("seconds") is not None
+                   or raw.get("returncode") is not None for raw in sides)
+            or sides[1].get("evidence") is not None):
+        issues.append({"code": "invalid_skip", **context, "detail": "Invalid skipped repetition record"})
+        return {side: Result("invalid") for side in SIDES}
+    return {side: INFERRED_TIMEOUT for side in SIDES}
+
+
+def _check_skip_sources(trials, skip_source, issues):
+    """Require each skipped repetition's source to be an executed timeout on both sides."""
+    for key, pair in trials.items():
+        if not any(result.inferred for result in pair.values()):
+            continue
+        source = trials.get((*key[:3], skip_source), {})
+        if not all(side in source and source[side].verdict == "timeout" and not source[side].inferred
+                   and source[side].stage == "execution" for side in SIDES):
+            issues.append({"code": "invalid_skip", **_key_details(key),
+                           "detail": f"Repetition {skip_source} did not time out on both sides"})
+            trials[key] = {side: Result("invalid") for side in SIDES}
+
+
+def _collect(rows, expected, order, timeout_seconds, bound, issues, skip_source=None):
     indexed, repeated, raw_count = _index_rows(rows, expected, issues)
     trials = {}
     hashes = defaultdict(set)
@@ -211,7 +243,11 @@ def _collect(rows, expected, order, timeout_seconds, bound, issues):
             issues.append({"code": "invalid_trial_settings", **_key_details(key), "fields": fields})
             trials[key] = {side: Result("invalid") for side in SIDES}
             continue
+        if "skipped" in row:
+            trials[key] = _skipped_result(row, key, skip_source, issues)
+            continue
         trials[key] = {side: _read_result(row, key, side, timeout_seconds, issues) for side in SIDES}
+    _check_skip_sources(trials, skip_source, issues)
     conflicting_inputs = set()
     for (model, prop), digests in hashes.items():
         if len(digests) > 1:
@@ -246,6 +282,7 @@ def _per_side(results, penalty):
         "outcomes": {outcome: outcomes[outcome] for outcome in OUTCOMES},
         "solved": sum(outcomes[verdict] for verdict in DEFINITE),
         "late_verdicts": sum(result.late_verdict is not None for result in results),
+        "inferred_timeouts": sum(result.inferred for result in results),
         "par2_seconds": fsum((result.seconds if result.verdict in DEFINITE else penalty) / len(results)
                              for result in results) if results else None,
         "tool_timing": {"samples": len(tool), "median_seconds": median(tool) if tool else None},
@@ -276,11 +313,13 @@ def _metrics(pairs, penalty):
     }
 
 
-def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound):
+def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound, skip_source=None):
     engines, order = tuple(engines), tuple(order)
     expected = _configuration(manifest, engines, order, timeout_seconds, bound)
     issues = []
-    trials, observed, raw_count = _collect(rows, expected, order, timeout_seconds, bound, issues)
+    if skip_source is not None and (type(skip_source) is not int or not 1 <= skip_source < len(order)):
+        raise ValueError("Expected a skip source repetition before the last repetition")
+    trials, observed, raw_count = _collect(rows, expected, order, timeout_seconds, bound, issues, skip_source)
     conflicts = _verdict_conflicts(trials)
     issues.extend(conflicts)
     by_engine = {engine: [] for engine in engines}
@@ -293,6 +332,7 @@ def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound):
         "bound": bound,
         "timeout_seconds": timeout_seconds,
         "baseline_first": list(order),
+        "skip_after_paired_timeout_in_repetition": skip_source,
         "timing": {
             "tool_seconds": "Supervisor wall time per side through observed completion or cutoff",
             "baseline_solver_seconds": "Wall time of completed direct Pono invocations, including parsing",
@@ -335,6 +375,11 @@ def _report(summary):
         f"PAR-2 averages all scheduled trials. Each on-time SAT or UNSAT contributes its "
         f"tool time. Every other outcome contributes {2 * timeout:g} s.",
         "",
+        *([f"When both sides of repetition {summary['skip_after_paired_timeout_in_repetition']} time out, "
+           "the later repetitions of that property and engine are not run. They count as timeouts "
+           "with the PAR-2 penalty, have no timing samples, and appear with stage `skipped` under "
+           "limits and failures.", ""]
+          if summary["skip_after_paired_timeout_in_repetition"] is not None else []),
         "| Engine | Side | Scheduled | SAT | UNSAT | Unknown | Timeout | OOM | Error | Missing | Invalid | "
         "PAR-2 (s) | Median tool (s) | Tool samples | Median solver (s) | Solver samples |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -376,15 +421,18 @@ def _report(summary):
 def write_summary(
     rows: Iterable[Mapping], destination: Path | str, *, manifest: dict[str, list[int]],
     engines: Iterable[str], order: Iterable[bool], timeout_seconds: float, bound: int,
+    skip_source: int | None = None,
 ) -> dict:
     """Write end-to-end JSON and Markdown summaries for the scheduled pairs.
 
     Repetitions start at one and follow the supplied baseline-first order.
     PAR-2 retains every scheduled side, including missing and invalid trials.
     The returned error count includes integrity issues and tool failures.
+    With ``skip_source``, a repetition after it may be a skipped record when
+    both sides of that source repetition timed out; it counts as a timeout.
     """
     summary = _summarize(rows, manifest=manifest, engines=engines, order=order,
-                         timeout_seconds=timeout_seconds, bound=bound)
+                         timeout_seconds=timeout_seconds, bound=bound, skip_source=skip_source)
     output = Path(destination)
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as staging:

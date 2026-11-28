@@ -21,6 +21,10 @@ from scripts.full_suite_trial import BASELINE_FIRST, BOUND, ENGINES
 from scripts.run_repaired_suite import MANIFEST_SHA256, PONO_SHA256, progress
 
 
+# Later repetitions are skipped when both sides time out in this repetition.
+SKIP_SOURCE = 1
+
+
 @dataclass(frozen=True)
 class Case:
     model: str
@@ -88,13 +92,30 @@ def measure(case, engine, repetition, baseline_first, pono, timeout, workspace):
     return row
 
 
+def skipped(case, engine, repetition, baseline_first, timeout):
+    """Record a repetition not run because both sides of SKIP_SOURCE hit the deadline."""
+    detail = f"Not run: both sides exceeded the {timeout:g}s wall deadline in repetition {SKIP_SOURCE}"
+    side = dict(verdict="timeout", seconds=None, returncode=None, detail=detail, stage="skipped", phase=None)
+    return dict(model=case.model, property_id=case.property_id, input_sha256=case.digest,
+                engine=engine, repetition=repetition, baseline_first=baseline_first,
+                timeout_seconds=timeout, bound=BOUND, cpu=next(iter(os.sched_getaffinity(0))),
+                skipped={"reason": "paired_timeout", "source_repetition": SKIP_SOURCE},
+                baseline=dict(side), constrained=dict(side, evidence=None))
+
+
 def measure_case(case, directory, workspace, pono, timeout):
     directory.mkdir(parents=True)
     trial_file = directory / "trials.jsonl"
     with trial_file.open("x", buffering=1) as trials:
         for engine in ENGINES:
+            skip = False
             for rep, first in enumerate(BASELINE_FIRST, 1):
-                row = measure(case, engine, rep, first, pono, timeout, workspace)
+                if skip:
+                    row = skipped(case, engine, rep, first, timeout)
+                else:
+                    row = measure(case, engine, rep, first, pono, timeout, workspace)
+                    skip = rep == SKIP_SOURCE and all(row[side]["verdict"] == "timeout"
+                                                      for side in ("baseline", "constrained"))
                 print(json.dumps(row, allow_nan=False), file=trials)
                 counter = run_full_suite.paired_progress
                 with counter.get_lock():
@@ -135,6 +156,9 @@ def main(argv=None):
                     extraction_memory_mib=4096, extraction_cpu_seconds=None, extraction_wall_seconds=None,
                     replay_timeout_ms=5000, replay_backends=["z3", "cvc5"],
                     engines=ENGINES, bound=BOUND, baseline_first=BASELINE_FIRST, pinned_cpus=cpus,
+                    repetition_policy=dict(skip_after_paired_timeout=True, source_repetition=SKIP_SOURCE,
+                                           skipped_outcome="timeout", par2="penalty",
+                                           timing_medians="excluded"),
                     properties=len(cases), pairs=total, manifest_sha256=manifest_digest, pono=identity,
                     commit=os.environ.get("ORX_COMMIT"), run=os.environ.get("ORX_RUN_ID"))
     (out / "protocol.json").write_text(json.dumps(protocol, indent=2) + "\n")
@@ -159,7 +183,7 @@ def main(argv=None):
                         rows.append(json.loads(line))
     progress("audit", step=0, of=1)
     summary = write_summary(rows, out, manifest=properties, engines=ENGINES, order=BASELINE_FIRST,
-                            timeout_seconds=args.tool_wall_seconds, bound=BOUND)
+                            timeout_seconds=args.tool_wall_seconds, bound=BOUND, skip_source=SKIP_SOURCE)
     code = int(bool(summary["errors"]))
     progress("audit", step=1, of=1, m={"audit_exit": code})
     return code

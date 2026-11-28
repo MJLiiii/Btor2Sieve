@@ -101,5 +101,12 @@ with Z3 and cvc5, writes the guarded constraints, and executes Pono. All of
 these steps share one monotonic wall deadline starting before process launch.
 A timeout terminates the invocation's process group and records the active
 phase. CPU pinning, engine choice, depth, and repetitions follow the local
-study protocol. HWMCC hardware and competition witness certification are
+study protocol.
+
+Each property and engine runs the first ABBA repetition in full. If both
+sides reach the deadline there, the remaining repetitions are recorded as
+skipped rather than executed. A skipped record has stage `skipped`, no
+seconds, and no evidence. The summary validates it against its source
+repetition, counts it as a timeout with the PAR-2 penalty, and leaves it out
+of timing medians. Any other first-repetition outcome runs every repetition. HWMCC hardware and competition witness certification are
 outside this timing comparison.
