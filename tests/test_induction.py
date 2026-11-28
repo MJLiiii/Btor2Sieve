@@ -92,7 +92,12 @@ def _write(tmp_path: Path, text: str, name: str = "model.btor2") -> Path:
 
 def _fake_pono(tmp_path: Path, script: str) -> str:
     path = tmp_path / "fake-pono"
-    path.write_text(f"#!{sys.executable}\nimport sys\n" + script)
+    path.write_text(f"#!{sys.executable}\n" + """
+import sys
+if '--printing-smt-solver' not in sys.argv:
+    print(f'Property index 1 is greater than the number of properties in file {sys.argv[-1]} (1)', file=sys.stderr)
+    sys.exit(2)
+""" + script)
     path.chmod(0o755)
     return str(path)
 
@@ -127,7 +132,7 @@ def test_unexpected_dump_contents_are_errors(tmp_path):
         read_transition_system(_fake_pono(tmp_path, DUMP.replace("state5@1", "other")), path)
     with pytest.raises(ValueError, match="could not read the transition system"):
         read_transition_system(_fake_pono(tmp_path, DUMP.split("(pop")[0] + "')\n"), path)
-    with pytest.raises(ValueError, match="within 0.3s"):
+    with pytest.raises(ValueError, match=r"did not print the transition system within .*s"):
         read_transition_system(_fake_pono(tmp_path, "import time; time.sleep(30)\n"), path, timeout=0.3)
 
 

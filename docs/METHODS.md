@@ -86,7 +86,7 @@ copy of the model without its `bad`, `fair` and `justice` lines, appends one
 constant-false `bad` with fresh IDs (Pono's BMC needs a property, and it is never
 used), and runs `pono -e bmc -k 1 -p 0 --printing-smt-solver --logging-smt-solver`.
 Pono asserts `I and A` at step 0 before its first `(push`, and `T and A and A'`
-right after its first `(pop`. It adds each `constraint` to both formulas, at
+right after its first `(pop`. The reader requires the next `(push 1)` to close the step phase. Premature EOF or timeout fails extraction. Pono adds each `constraint` to both formulas, at
 both steps. Variables `state<ID>@0` and `input<ID>@0` are renamed `s_<ID>` and
 `i_<ID>`, and their `@1` copies are renamed `s_<ID>__next` and `i_<ID>__next`. `prime` in `pono.py`
 forms `C'` with the same names. A model without states gives `true` for both.
@@ -276,7 +276,7 @@ The validator first asks whether H is satisfiable. It then creates a fresh solve
 | UNKNOWN | any | unknown, with reason |
 | UNSAT | UNKNOWN | unknown: implication proved, non-vacuity unresolved |
 
-All query artifacts are self-contained SMT-LIB2 with explicit logic. JSON stores source hashes, exact hypotheses, candidate expressions, source node IDs, solver/version/configuration, status, timing, and artifact hashes. Replay checks hashes and solves both implications and hypotheses in fresh solver instances. A separate CLI invocation gives process separation; optional cvc5 gives solver diversity. `--accepted-only` still replays hypotheses so non-vacuity evidence is included. A failed, empty, or mismatched replay exits nonzero.
+The validator serializes each original query as self-contained SMT-LIB2 before calling the solver, preserving the assertions for independent replay. JSON stores source hashes, exact hypotheses, candidate expressions, source node IDs, solver/version/configuration, status, timing, and artifact hashes. Replay checks hashes and solves both implications and hypotheses in fresh solver instances. A separate CLI invocation gives process separation; optional cvc5 gives solver diversity. `--accepted-only` still replays hypotheses so non-vacuity evidence is included. A failed, empty, or mismatched replay exits nonzero.
 
 The trusted computing base is Pono's BTOR2 frontend and the SMT backend. Cross-solver agreement reduces solver-specific risk but does not validate the frontend. SMT obligations are not proof certificates checked by a small proof kernel. Source provenance and frontend semantic tests address a different part of this trust boundary.
 
@@ -286,7 +286,7 @@ The validator's hypothesis P comes from Pono, an external model checker with its
 
 Candidate discovery and validation both use Pono's P, and candidates are built from P's subterms, so every expression's meaning comes from Pono. Before the earlier builtin parser was removed, Pono's P and the builtin parser's P were checked to be logically equivalent for every property of the examples and of a 42-model, 216-property benchmark sample.
 
-For inputs with safety properties, Pono reads the property-only copy described above. For inputs without a `bad` line, it checks the original file. Each report records the Pono executable's path, SHA-256 and version output. On x86-64 Linux, `shell.nix` pins the standalone engine from [Pono's SV-COMP 2027 distribution](https://doi.org/10.5281/zenodo.24318466) at commit `20b3aec0`. The conversion and property-splitting scripts use the same frontend checks.
+Pono checks the complete source before Btor2Sieve removes any directives. An invalid reference in initialization, a constraint, or a liveness directive fails the model even when that directive plays no role in the selected proof. Each report records the Pono executable's path, SHA-256 and version output. On x86-64 Linux, `shell.nix` pins the standalone engine from [Pono's SV-COMP 2027 distribution](https://doi.org/10.5281/zenodo.24318466) at commit `20b3aec0`. The conversion and property-splitting scripts use the same frontend checks.
 
 ## Verification experiment
 

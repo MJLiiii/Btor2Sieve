@@ -56,9 +56,12 @@ def render_parallel_index(run: dict, rows: list[dict], receipts: list[dict],
         values = totals.get(receipt["path"], {})
         resources = receipt.get("resources") or {}
         peak = resources.get("peak_memory_bytes")
+        outcome = badge(receipt["status"])
+        for item in receipt.get("incomplete_scopes", []):
+            outcome += f'<br>{escape(item["scope"])}: {escape(item["reason"])}'
         model_rows.append(row([
             model_label(receipt["path"], report_links.get(receipt["id"])),
-            badge(receipt["status"]),
+            outcome,
             _number(values.get("candidates")),
             _number(values.get("accepted")),
             _number(resources.get("wall_seconds"), 3),

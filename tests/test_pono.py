@@ -64,9 +64,18 @@ def _equivalent(left: z3.BoolRef, right: z3.BoolRef) -> bool:
     return solver.check() == z3.unsat
 
 
-def _fake_pono(tmp_path: Path, script: str) -> str:
+def _fake_pono(tmp_path: Path, script: str, *, validation_delay: float = 0) -> str:
     path = tmp_path / "fake-pono"
     path.write_text(f"#!{sys.executable}\nimport sys\nargs = sys.argv[1:]\nname = args[-1] if args else ''\n"
+                    + f"""
+if '--logging-smt-solver' in args and '--printing-smt-solver' not in args:
+    import time
+    time.sleep({validation_delay})
+    index = args[args.index('-p') + 1]
+    print(f'Property index {{index}} is greater than the number of properties in file {{name}} ({{index}})',
+          file=sys.stderr)
+    sys.exit(2)
+"""
                     + script)
     path.chmod(0o755)
     return str(path)
@@ -109,13 +118,79 @@ def test_pono_reads_every_example_property(path):
 
 def test_pono_parse_errors_are_reported(tmp_path):
     path = _write(tmp_path, "1 sort bitvec 8\n2 state 1 x\n3 add 1 2 9\n4 bad 3\n")
-    with pytest.raises(ValueError, match="Pono could not read the property: .*line 3"):
+    with pytest.raises(ValueError, match="Pono could not read .*line 3"):
         read_model("pono", path)
     with pytest.raises(ValueError, match="line 3"):
         check_readable("pono", path)
     check_readable("pono", _write(tmp_path, "1 sort bitvec 8\n2 state 1 x\n", "nobad.btor2"))
     with pytest.raises(ValueError, match="bad directive 99"):
         read_model("pono", _write(tmp_path, COUNTER), property_ids=[99])
+
+
+def test_malformed_original_file_end_is_reported_by_pono(tmp_path):
+    path = _write(tmp_path, "1 sort bitvec 1\n2 input 1 x\n3 bad 2")
+    with pytest.raises(ValueError, match="line 3:.*new-line"):
+        read_model("pono", path)
+
+
+@pytest.mark.parametrize("directive", [
+    "15 init 2 5 3",
+    "15 constraint 12",
+    "15 fair 99",
+    "15 justice 1 12",
+    "15 bad 99",
+])
+def test_original_directives_are_validated_even_when_ignored(tmp_path, directive):
+    path = _write(tmp_path, COUNTER + directive + "\n")
+    with pytest.raises(ValueError, match="line 16"):
+        read_model("pono", path, property_ids=[11])
+    with pytest.raises(ValueError, match="line 16"):
+        read_model("pono", path, property_ids=[])
+    with pytest.raises(ValueError, match="line 16"):
+        check_readable("pono", path)
+    with pytest.raises(ValueError, match="line 16"):
+        read_transition_system("pono", path)
+
+
+def test_invalid_source_reaches_inspect_and_extract_errors(tmp_path, capsys):
+    path = _write(tmp_path, COUNTER + "15 justice 1 99\n")
+    assert main(["inspect", str(path)]) == 2
+    assert "line 16" in capsys.readouterr().err
+    for method in ("implied", "induction"):
+        report = analyze([path], tmp_path / method, GenerationOptions(), method=method)
+        assert not report["models"] and not report["records"]
+        (error,) = report["errors"]
+        assert "line 16" in error["error"]
+
+
+def test_valid_liveness_does_not_change_properties_or_transition_system(tmp_path):
+    text = COUNTER + "15 bad -10 opposite\n16 fair 13\n17 justice 1 -13\n"
+    path = _write(tmp_path, text)
+    model = read_model("pono", path, property_ids=[15, 11])
+    assert model.path == path and model.lines == scan(text)
+    assert model.bad_ids == [11, 15]
+    opposite, bound = model.properties
+    assert (opposite.id, opposite.index, bound.id, bound.index) == (15, 1, 11, 0)
+    assert _equivalent(opposite.hypothesis, z3.Not(COUNTER_P))
+    assert _equivalent(bound.hypothesis, COUNTER_P)
+    system = read_transition_system("pono", path)
+    baseline = read_transition_system("pono", _write(tmp_path, COUNTER, "baseline.btor2"))
+    assert system.path == path and system.lines == model.lines and system.bad_ids == model.bad_ids
+    assert _equivalent(system.init, baseline.init)
+    assert _equivalent(system.step, baseline.step)
+
+
+@pytest.mark.parametrize("directive", ["", "3 constraint 2\n", "3 fair 2\n", "3 justice 1 2\n"])
+def test_valid_source_without_bad_directives(tmp_path, directive):
+    path = _write(tmp_path, "1 sort bitvec 1\n2 input 1 x\n" + directive)
+    assert read_model("pono", path).properties == []
+    check_readable("pono", path)
+    system = read_transition_system("pono", path)
+    assert system.bad_ids == []
+    current = z3.BitVec("i_2", 1) == 1
+    following = z3.BitVec("i_2__next", 1) == 1
+    assert _equivalent(system.init, current if "constraint" in directive else z3.BoolVal(True))
+    assert _equivalent(system.step, z3.And(current, following) if "constraint" in directive else z3.BoolVal(True))
 
 
 DUMP = """
@@ -131,8 +206,47 @@ def test_unexpected_dump_contents_are_errors(tmp_path):
     assert _equivalent(prop.hypothesis, COUNTER_P)
     with pytest.raises(ValueError, match="not a state or input"):
         read_model(_fake_pono(tmp_path, DUMP.replace("state5@0", "other5")), path)
-    with pytest.raises(ValueError, match="within 0.3s"):
+    with pytest.raises(ValueError, match=r"did not print the property within .*s"):
         read_model(_fake_pono(tmp_path, "import time; time.sleep(30)\n"), path, timeout=0.3)
+
+
+def test_original_validation_shares_the_first_property_timeout(tmp_path):
+    path = _write(tmp_path, COUNTER)
+    fake = _fake_pono(tmp_path, "import time; time.sleep(0.70)\n" + DUMP, validation_delay=0.45)
+    with pytest.raises(ValueError, match="did not print the property within"):
+        read_model(fake, path, timeout=1.0)
+
+
+STEP_DUMP = """
+print('(assert true)', '(push 1)', '(assert false)', '(check-sat)',
+      '(pop 1)', '(assert true)', sep='\\n', flush=True)
+"""
+
+
+@pytest.mark.parametrize(("tail", "error"), [
+    ("", "could not read the transition system"),
+    ("print('frontend failed', file=sys.stderr); sys.exit(2)", "frontend failed"),
+    ("print('(push 1)', end='')", "could not read the transition system"),
+    ("import time; time.sleep(30)", "did not print the transition system within"),
+])
+def test_transition_dump_requires_completion_marker(tmp_path, tail, error):
+    path = _write(tmp_path, COUNTER)
+    with pytest.raises(ValueError, match=error):
+        read_transition_system(_fake_pono(tmp_path, STEP_DUMP + tail), path, timeout=0.5)
+
+
+def test_frontend_stops_after_complete_dump(tmp_path):
+    path = _write(tmp_path, COUNTER)
+    hang = "import time; time.sleep(30)\n"
+    timeout = 3.0
+    model = read_model(_fake_pono(tmp_path, DUMP + "sys.stderr.flush()\n" + hang), path, timeout=timeout)
+    (prop,) = model.properties
+    assert model.seconds < timeout
+    assert _equivalent(prop.hypothesis, COUNTER_P)
+    system = read_transition_system(
+        _fake_pono(tmp_path, STEP_DUMP + "print('(push 1)', flush=True)\n" + hang), path, timeout=timeout)
+    assert system.seconds < timeout
+    assert z3.is_true(system.init) and z3.is_true(system.step)
 
 
 def test_extract_records_pono_and_needs_it(tmp_path, capsys):
@@ -193,6 +307,23 @@ def test_pono_reads_written_formulas_back_unchanged(tmp_path, formula):
     text = WIDE + "\n".join(writer.lines) + f"\n{writer.next_id} bad -{node}\n"
     (prop,) = read_model("pono", _write(tmp_path, text)).properties
     assert _equivalent(prop.hypothesis, formula)
+
+
+@pytest.mark.parametrize("bits", ["1" * 16000, "00" + "1010" * 4000], ids=["all-ones", "leading-zeros"])
+def test_very_wide_constants_roundtrip_without_decimal_conversion(tmp_path, bits):
+    width = len(bits)
+    (formula,) = z3.parse_smt2_string(
+        f"(declare-const s_3 (_ BitVec {width}))\n(assert (= s_3 #b{bits}))")
+    writer = Btor2Writer(4)
+    node = writer.bit(formula)
+    literal = next(line for line in scan("\n".join(writer.lines)) if line.op == "const")
+    assert literal.words[1] == bits
+    declarations = f"1 sort bitvec 1\n2 sort bitvec {width}\n3 state 2 x\n"
+    emitted = "\n".join(writer.lines) + f"\n{writer.next_id} bad -{node}\n"
+    (prop,) = read_model("pono", _write(tmp_path, declarations + emitted)).properties
+    assert _equivalent(prop.hypothesis, formula)
+    writer.const(int(bits, 2), width)
+    assert writer.lines[-1].split()[-1] == bits
 
 
 @pytest.mark.parametrize("op, rotate", [("rol", z3.RotateLeft), ("ror", z3.RotateRight)])
@@ -276,12 +407,23 @@ def test_run_pono_reads_the_verdict_after_solver_warnings(tmp_path):
     assert "constant arrays" in result.detail
 
 
+@pytest.mark.parametrize(("verdict", "status"), [("sat", 0), ("unsat", 1), ("unknown", 255)])
+def test_run_pono_accepts_pinned_verdict_exit_codes(tmp_path, verdict, status):
+    fake = _fake_pono(tmp_path, f"print({verdict!r}); sys.exit({status})\n")
+    result = run_pono(fake, tmp_path / "m.btor2", "bmc", 0, 10)
+    assert (result.verdict, result.returncode) == (verdict, status)
+
+
 def test_run_pono_reports_errors_and_timeouts(tmp_path):
     broken = _fake_pono(tmp_path, "sys.stderr.write('parse failure'); sys.exit(1)\n")
     assert (result := run_pono(broken, tmp_path / "m", "bmc", 0, 10)).verdict == "error"
     assert result.detail == "parse failure"
-    crash = _fake_pono(tmp_path, "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)\n")
-    assert run_pono(crash, tmp_path / "m", "ic3ia", 10, 10).detail == "Pono crashed with signal 11"
+    crash = _fake_pono(tmp_path, "import os, signal\nprint('sat', flush=True)\nos.kill(os.getpid(), signal.SIGSEGV)\n")
+    result = run_pono(crash, tmp_path / "m", "ic3ia", 10, 10)
+    assert result.verdict == "error" and "Pono crashed with signal 11" in result.detail
+    failed = _fake_pono(tmp_path, "print('sat'); print('fatal failure', file=sys.stderr); sys.exit(2)\n")
+    result = run_pono(failed, tmp_path / "m", "ic3ia", 10, 10)
+    assert result.verdict == "error" and "fatal failure" in result.detail
     slow = _fake_pono(tmp_path, "import time; time.sleep(5)\n")
     assert run_pono(slow, tmp_path / "m", "bmc", 0, 0.2).verdict == "timeout"
 

@@ -4,7 +4,7 @@ import z3
 import pytest
 
 from btor2sieve.pono import read_model
-from btor2sieve.validation import Validator, property_scopes, replay_smt2
+from btor2sieve.validation import InductionValidator, Validator, property_scopes, replay_smt2
 
 
 def test_invalid_candidate_has_counterexample_and_valid_one_replays():
@@ -48,6 +48,52 @@ def test_resource_exhaustion_is_unknown_not_proof():
     result = Validator(h, rlimit=1).check(xs[0] == 0)
     assert result.status == "unknown"
     assert result.reason
+
+
+@pytest.mark.parametrize("operation", [lambda x, y: x / y, z3.SRem, lambda x, y: x % y,
+                                       z3.UDiv, z3.URem])
+def test_exports_preserve_original_queries_before_preprocessing(monkeypatch, operation):
+    x, y = z3.BitVecs("s_1 s_2", 8)
+    hypothesis = operation(x, y) == 2
+    candidate = x == 0
+    rewritten = []
+
+    def interrupted_check(solver, *assumptions):
+        # Deterministically reproduce Z3's post-preprocessing assertion state,
+        # without depending on a timeout race or a specific solver version.
+        assertions = list(solver.assertions())
+        solver.reset()
+        solver.add(*(z3.simplify(a, hi_div0=False) for a in assertions))
+        rewritten.append(solver.to_smt2())
+        return z3.unknown
+
+    with monkeypatch.context() as patch:
+        patch.setattr(z3.Solver, "check", interrupted_check)
+        validator = Validator(hypothesis)
+        result = validator.check(candidate)
+        induction = InductionValidator(hypothesis, hypothesis)
+        inductive_result = induction.check(candidate)
+    assert result.status == inductive_result.status == "unknown"
+    assert any("_i " in text or "div0 " in text for text in rewritten)
+    next_x = z3.BitVec("s_1__next", 8)
+    exports = [(validator.hypothesis_smt2, hypothesis),
+               (result.smt2, z3.And(hypothesis, z3.Not(candidate))),
+               (induction.hypotheses["init"]["smt2"], hypothesis),
+               (induction.hypotheses["step"]["smt2"], hypothesis),
+               (inductive_result.queries[0].smt2, z3.And(hypothesis, z3.Not(candidate))),
+               (inductive_result.queries[1].smt2,
+                z3.And(candidate, hypothesis, z3.Not(next_x == 0)))]
+    for text, original in exports:
+        assert "_i " not in text and "div0 " not in text
+        # Equivalence includes y == 0: the export must retain the total SMT-LIB
+        # operation, not just agree when the divisor is nonzero.
+        solver = z3.Solver()
+        solver.add(z3.And(*z3.parse_smt2_string(text)) != original)
+        assert solver.check() == z3.unsat
+    pytest.importorskip("cvc5")
+    for text, _ in exports:
+        replay = replay_smt2(text, backend="cvc5")
+        assert replay.status in {"sat", "unsat"}, replay.reason
 
 
 def test_replay_does_not_treat_bad_smt_or_multiple_checks_as_success():

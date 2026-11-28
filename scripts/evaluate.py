@@ -219,7 +219,8 @@ def main() -> int:
         interrupted = isinstance(exc, KeyboardInterrupt)
         state = "interrupted" if interrupted else "failed"
         evaluation["runs"][MODE] = {
-            "status": state, "method": MODE, "output_directory": OUTPUT_DIRECTORY,
+            "status": state, "returncode": 130 if interrupted else 1,
+            "method": MODE, "output_directory": OUTPUT_DIRECTORY,
             "jobs": args.jobs, "errors": [{"error": str(exc) or "Evaluation interrupted"}],
         }
         _save(destination, evaluation, comparison)

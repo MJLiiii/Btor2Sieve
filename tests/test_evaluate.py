@@ -435,7 +435,10 @@ def test_bad_model_is_reported_without_losing_other_models(tmp_path):
     assert run["replay"]["z3"]["checked"] > 0
     assert {model["path"] for model in report["models"]} == {str(file) for file in files}
     assert report["errors"] and report["records"]
-    assert {row["model"] for row in rows} == {str(file) for file in files}
+    assert {row["model"] for row in rows} == {str(file) for file in [*files, malformed]}
+    (failure,) = [row for row in rows if row["model"] == str(malformed)]
+    assert failure["outcome"] == "failed" and failure["peak_memory_mib"]
+    assert failure["scope"] == "" and failure["accepted"] == ""
 
 
 @pytest.mark.parametrize("search_complete,validation_complete,exit_code", [
@@ -490,8 +493,46 @@ def test_search_coverage_is_preserved_separately_from_validation_counts(
     assert rows[1]["search_complete"] == str(search_complete)
     assert rows[1]["search_validation_complete"] == str(validation_complete)
     assert rows[1]["search_reason"] == ("" if search_complete else "timeout")
+    detail = json.loads((output / RUN_DIRECTORY / "run-status.json").read_text())["models"][1]
+    assert detail["status"] == rows[1]["outcome"] == ("failed" if exit_code else "completed")
+    if exit_code:
+        (issue,) = detail["incomplete_scopes"]
+        assert issue["reason"] == ("timeout" if not search_complete else "validation incomplete")
+        assert f'{issue["scope"]}: {issue["reason"]}' in (output / RUN_DIRECTORY / "report.html").read_text()
     assert all(int(row["candidates"]) == sum(int(row[status]) for status in
                ("accepted", "rejected", "unknown", "vacuous")) for row in rows)
+
+
+def test_failed_navigation_refresh_preserves_child_page_and_failure_status(tmp_path, monkeypatch):
+    evaluate_script = load_evaluate(monkeypatch)
+    (tmp_path / "one.btor2").write_text(MODEL)
+    output = tmp_path / "evaluation"
+    monkeypatch.setattr(sys, "argv", ["evaluate", "--benchmarks", str(tmp_path), "--out", str(output),
+                        "--skip-cvc5", "--jobs", "1", "--memory-limit-mib", "512", *MATCHED])
+    monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
+    method = output / RUN_DIRECTORY
+    page = method / "models/m0000/report.html"
+    staged = page.with_name("report.html.tmp")
+    original = []
+    write_text = Path.write_text
+
+    def interrupt_refresh(path, text, *args, **kwargs):
+        if path == staged:
+            original.append(page.read_bytes())
+            write_text(path, text[:32])
+            raise OSError(28, "No space left on device", str(path))
+        return write_text(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", interrupt_refresh)
+    assert evaluate_script.main() == 1
+    assert original == [page.read_bytes()] and not staged.exists()
+    assert "No space left" in (method / "report.html").read_text()
+    evaluation, report, rows = load_results(output)
+    assert evaluation["runs"]["implied"]["returncode"] == 1
+    assert report["parallel_execution"]["status"] == rows[0]["outcome"] == "failed"
+    assert any("No space left" in error["error"] for error in report["errors"])
+    for directory in (output, method):
+        assert json.loads((directory / "run-status.json").read_text())["status"] == "failed"
 
 
 @pytest.mark.parametrize("failure", ["extraction", "replay", "malformed-replay"])
@@ -523,6 +564,7 @@ def test_subprocess_failure_is_recorded(tmp_path, monkeypatch, failure):
     assert list(evaluation["runs"]) == ["implied"]
     run = evaluation["runs"]["implied"]
     assert run["output_directory"] == RUN_DIRECTORY
+    assert run["returncode"] == 1
     model = output / RUN_DIRECTORY / "models/m0000"
     receipt = json.loads((output / RUN_DIRECTORY / "run-status.json").read_text())["models"][0]
     assert receipt["status"] == "failed"

@@ -6,8 +6,9 @@ formula is P, the hypothesis everything else works from. Candidate
 constraints are built from P's subterms (`vocabulary.py`) and proved against
 P with Z3 (`validation.py`).
 
-How P is read: Pono runs BMC at bound 0 on the model without its init,
-environment-constraint, fair and justice lines, with `--printing-smt-solver`.
+How P is read: Pono validates the original file, then runs BMC at bound 0 on
+the model without its init, environment-constraint, fair and justice lines,
+with `--printing-smt-solver`.
 Pono prints every SMT query to stderr; the first assertion after the first
 `(push 1)` is "the selected bad holds at step 0", so P is its negation. Pono
 names variables `state<ID>@0` and `input<ID>@0` after the BTOR2 line IDs;
@@ -42,7 +43,7 @@ import z3
 
 ENGINES = ("bmc", "bmc-sp", "dar", "ind", "interp", "ismc", "mbic3", "ic3bits", "ic3ia",
            "msat-ic3ia", "ic3sa", "sygus-pdr")
-VERDICTS = ("sat", "unsat", "unknown")
+_VERDICT_EXIT_CODES = {"sat": 0, "unsat": 1, "unknown": 255}
 # Lines left out before Pono reads a property: only the property itself is
 # assumed, and liveness lines play no part.
 PROPERTY_DROPPED = frozenset({"init", "constraint", "fair", "justice"})
@@ -149,17 +150,42 @@ def _bad_ids(lines: list[Line]) -> list[int]:
     return [line.id for line in lines if line.op == "bad"]
 
 
-def _load(pono: str, path: Path, timeout: float) -> tuple[str, list[Line]]:
-    """Read and scan a model file, probing operators older Pono builds misread."""
-    text = path.read_text()
+def _remaining(deadline: float, path: Path) -> float:
+    seconds = deadline - perf_counter()
+    if seconds <= 0:
+        raise ValueError(f"Pono timed out reading {path}")
+    return seconds
+
+
+def _load(pono: str, path: Path, copy: Path, deadline: float) -> tuple[str, list[Line]]:
+    """Validate the source snapshot before it is rewritten for the SMT dump."""
+    copy.write_bytes(path.read_bytes())
+    text = copy.read_text()
     lines = scan(text)
+    _validate_source(pono, path, copy, len(_bad_ids(lines)), _remaining(deadline, path))
     operators = {line.op for line in lines} & _PROBED_OPS
     if operators:
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe.btor2"
             for op in sorted(operators):
-                _check_operator(pono, path, probe, op, timeout)
+                _check_operator(pono, path, probe, op, deadline)
     return text, lines
+
+
+def _validate_source(pono: str, path: Path, copy: Path, count: int, timeout: float) -> None:
+    # Pono parses the whole file before checking the property index. Deliberately
+    # selecting the first nonexistent bad stops it before any solver search.
+    command = [pono, "-e", "bmc", "-k", "0", "-p", str(count), "--logging-smt-solver", str(copy)]
+    try:
+        process = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"Pono did not finish reading {path} within {timeout:.3g}s") from None
+    expected = f"Property index {count} is greater than the number of properties in file {copy} ({count})"
+    if process.returncode == 2 and any(expected in stream.splitlines()
+                                       for stream in (process.stderr, process.stdout)):
+        return
+    detail = (process.stderr.strip() or process.stdout.strip())[-500:]
+    raise ValueError(f"Pono could not read {path}" + (f": {detail}" if detail else ""))
 
 
 def symbols(lines: list[Line]) -> dict[str, str | None]:
@@ -205,39 +231,54 @@ def _read_dump(command: list[str], timeout: float, until: str, what: str) -> tup
     messages: list[str] = []
     phases: dict[str, list[str]] = {"init": [], "bad": [], "step": []}
     phase, finished = "init", False
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    # Kill from a timer: a silent Pono would otherwise block the read forever.
-    timer = threading.Timer(timeout, process.kill)
-    timer.start()
-    try:
-        assert process.stdout is not None
-        for line in process.stdout:
-            if line.startswith("(declare-fun "):
-                declarations.append(line.rstrip("\n"))
-            elif line.startswith("(push"):
-                if phase == "step":
-                    finished = True  # Every step assertion has been printed.
+    timed_out = threading.Event()
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as process:
+        # Kill from a timer: a silent Pono would otherwise block the read forever.
+        def stop_on_timeout() -> None:
+            timed_out.set()
+            process.kill()
+
+        timer = threading.Timer(timeout, stop_on_timeout)
+        timer.start()
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                if timed_out.is_set():
                     break
-                phase = "bad" if phase == "init" else phase
-            elif line.startswith("(pop"):
-                phase = "step" if phase == "bad" else phase
-            elif line.startswith("(assert "):
-                phases[phase].append(line.rstrip("\n"))
-                if phase == "bad" and until == "bad":
+                if not line.endswith("\n"):
+                    messages.append(line.strip())
                     break
-            elif not line.startswith("("):
-                messages.append(line.strip())
-    finally:
-        timed_out = not timer.is_alive()
-        timer.cancel()
-        process.kill()
-        process.wait()
-    # A timeout can cut off the step phase; a later push or Pono's own exit cannot.
-    if phases[until] and (until == "bad" or finished or not timed_out):
+                line = line.rstrip()
+                if line.startswith("(declare-fun "):
+                    declarations.append(line)
+                elif line == "(push 1)" and phase == "init":
+                    phase = "bad"
+                elif line == "(pop 1)" and phase == "bad" and phases["bad"]:
+                    phase = "step"
+                elif line == "(push 1)" and phase == "step":
+                    finished = bool(phases["step"])
+                    break
+                elif line.startswith(("(push", "(pop")):
+                    break
+                elif line.startswith("(assert "):
+                    phases[phase].append(line)
+                    if phase == "bad" and until == "bad":
+                        finished = True
+                        break
+                elif not line.startswith("("):
+                    messages.append(line)
+                    if line == "error":
+                        break
+        finally:
+            timer.cancel()
+            process.kill()
+            timer.join()
+    if finished:
         return declarations, phases
-    if timed_out:
-        raise ValueError(f"Pono did not print {what} within {timeout:g}s")
-    detail = "\n".join(m for m in messages if m not in {"error", "b0"})[-500:]
+    if timed_out.is_set():
+        raise ValueError(f"Pono did not print {what} within {timeout:.3g}s")
+    detail = "\n".join(m for m in messages if m != "error" and not re.fullmatch(r"b\d+", m))[-500:]
     raise ValueError(f"Pono could not read {what}" + (f": {detail}" if detail else ""))
 
 
@@ -279,7 +320,7 @@ def _property(pono: str, path: Path, index: int, property_id: int, timeout: floa
     return z3.Not(_rename_variables(bad, _PONO_VARIABLE, f"Pono's property {property_id}", "step 0"))
 
 
-def _check_operator(pono: str, path: Path, probe: Path, op: str, timeout: float) -> None:
+def _check_operator(pono: str, path: Path, probe: Path, op: str, deadline: float) -> None:
     """Check the executable's actual SMT dump against BTOR2 semantics."""
     if op == "usubo":
         probe.write_text(_USUBO_PROBE)
@@ -295,11 +336,11 @@ def _check_operator(pono: str, path: Path, probe: Path, op: str, timeout: float)
         expected = z3.And(variable_result == rotate(x, amount), constant_result == rotate(x, 8))
         meaning = "rotation by the operand value"
     try:
-        actual = _property(pono, probe, 0, property_id, timeout)
+        actual = _property(pono, probe, 0, property_id, _remaining(deadline, path))
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path}: could not verify Pono's BTOR2 {op} semantics: {exc}") from exc
     solver = z3.Solver()
-    solver.set(timeout=1000)
+    solver.set(timeout=max(1, min(1000, int(_remaining(deadline, path) * 1000))))
     solver.add(actual != expected)
     result = solver.check()
     if result == z3.sat:
@@ -312,35 +353,26 @@ def read_model(pono: str, path: Path, *, property_ids: list[int] | None = None,
                timeout: float = 300.0) -> PonoModel:
     """Have Pono read every selected property of a model file."""
     start = perf_counter()
-    text, lines = _load(pono, path, timeout)
-    bads = _bad_ids(lines)
-    selected = bads if property_ids is None else list(property_ids)
-    for property_id in selected:
-        if property_id not in bads:
-            raise ValueError(f"bad directive {property_id} not found in {path}")
+    deadline = start + timeout
     properties = []
     with tempfile.TemporaryDirectory() as directory:
         stripped = Path(directory) / path.name
-        stripped.write_text("\n".join(without(text, lines, PROPERTY_DROPPED)) + "\n")
-        if not bads:
-            _parses_without_property(pono, path, timeout)  # Pono must still accept the file.
+        text, lines = _load(pono, path, stripped, deadline)
+        bads = _bad_ids(lines)
+        selected = bads if property_ids is None else list(property_ids)
+        for property_id in selected:
+            if property_id not in bads:
+                raise ValueError(f"bad directive {property_id} not found in {path}")
+        if selected:
+            stripped.write_text("\n".join(without(text, lines, PROPERTY_DROPPED)) + "\n")
         for property_id in selected:
             index = bads.index(property_id)
-            properties.append(Property(property_id, index,
-                                       _property(pono, stripped, index, property_id, timeout)))
+            hypothesis = _property(pono, stripped, index, property_id, _remaining(deadline, path))
+            properties.append(Property(property_id, index, hypothesis))
+            # Source validation shares the first property's budget. Each later
+            # property gets the configured per-property timeout.
+            deadline = perf_counter() + timeout
     return PonoModel(path, lines, properties, perf_counter() - start)
-
-
-def _parses_without_property(pono: str, path: Path, timeout: float) -> None:
-    # Without a property, Pono still parses the whole file before it notices.
-    try:
-        process = subprocess.run([pono, "-e", "bmc", "-k", "0", str(path)], capture_output=True,
-                                 text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise ValueError(f"Pono did not finish reading {path} within {timeout:g}s") from None
-    if "greater than the number of properties" not in process.stdout + process.stderr:
-        output = (process.stdout + process.stderr).replace("error\nb0", "").strip()[-500:]
-        raise ValueError(f"Pono could not read {path}: {output}")
 
 
 def check_readable(pono: str, path: Path, timeout: float = 300.0) -> None:
@@ -393,15 +425,16 @@ def read_transition_system(pono: str, path: Path, timeout: float = 300.0) -> Tra
     formula, at both steps).
     """
     start = perf_counter()
-    text, lines = _load(pono, path, timeout)
-    first = max((line.id for line in lines), default=0) + 1
-    placeholder = [f"{first} sort bitvec 1", f"{first + 1} zero {first}", f"{first + 2} bad {first + 1}"]
+    deadline = start + timeout
     with tempfile.TemporaryDirectory() as directory:
         copy = Path(directory) / path.name
+        text, lines = _load(pono, path, copy, deadline)
+        first = max((line.id for line in lines), default=0) + 1
+        placeholder = [f"{first} sort bitvec 1", f"{first + 1} zero {first}", f"{first + 2} bad {first + 1}"]
         copy.write_text("\n".join([*without(text, lines, SYSTEM_DROPPED), *placeholder]) + "\n")
         command = [pono, "-e", "bmc", "-k", "1", "-p", "0",
                    "--printing-smt-solver", "--logging-smt-solver", str(copy)]
-        declarations, phases = _read_dump(command, timeout, "step", "the transition system")
+        declarations, phases = _read_dump(command, _remaining(deadline, path), "step", "the transition system")
     if not phases["init"]:
         raise ValueError("Pono printed no initial-state assertion")
     init = _conjunction(declarations, phases["init"], "initial states")
@@ -526,7 +559,7 @@ class Btor2Writer:
         if kind == z3.Z3_OP_FALSE:
             return self.const(0, 1)
         if kind == z3.Z3_OP_BNUM:
-            return self.const(expr.as_long(), expr.size())
+            return self.line("const", sort, expr.as_binary_string().zfill(expr.size()))
         if kind in _FOLD:
             op, children = _FOLD[kind], expr.children()
             result, width = args[0], _sort_key(children[0].sort())[1] if kind == z3.Z3_OP_CONCAT else 0
@@ -588,24 +621,27 @@ def run_pono(pono: str, path: Path, engine: str, bound: int, timeout: float) -> 
     """Run Pono once and read its verdict from the first verdict line.
 
     Backend solvers may print warnings to stdout first (Bitwuzla does for
-    constant arrays). Pono's exit status is not a safety verdict (it returns
-    0 for sat), so it is recorded but not interpreted.
+    constant arrays). Accept Pono's verdict-specific exit status, or zero
+    from wrappers that normalize successful exits.
     """
     command = [pono, "-e", engine, "-k", str(bound), str(path)]
     start = perf_counter()
     try:
-        process = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        process = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return PonoResult("timeout", perf_counter() - start)
     elapsed = perf_counter() - start
-    for line in process.stdout.splitlines():
-        if line.strip() in VERDICTS:
-            warnings = [w for w in process.stdout.splitlines() if "warning" in w.lower()]
-            return PonoResult(line.strip(), elapsed, process.returncode,
-                              "; ".join(dict.fromkeys(warnings)) or None)
+    lines = [line.strip() for line in process.stdout.splitlines()]
+    verdict = next((line for line in lines if line in _VERDICT_EXIT_CODES), None)
+    if verdict is not None and "error" not in lines and process.returncode in {0, _VERDICT_EXIT_CODES[verdict]}:
+        warnings = [line for line in lines if "warning" in line.lower()]
+        return PonoResult(verdict, elapsed, process.returncode, "; ".join(dict.fromkeys(warnings)) or None)
     detail = (process.stderr.strip() or process.stdout.strip())[-500:] or None
     if process.returncode < 0:  # Killed by a signal, e.g. a segmentation fault inside Pono.
         detail = f"Pono crashed with signal {-process.returncode}" + (f": {detail}" if detail else "")
+    elif verdict is not None:
+        detail = f"Pono exited with status {process.returncode} after printing {verdict}" + (
+            f": {detail}" if detail else "")
     return PonoResult("error", elapsed, process.returncode, detail)
 
 

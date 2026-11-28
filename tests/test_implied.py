@@ -8,6 +8,7 @@ The first half covers the default (uncapped) profile; the second half covers
 the bounded profile selected with matched budgets.
 """
 
+from collections import Counter
 from dataclasses import replace
 from decimal import Decimal
 
@@ -17,8 +18,8 @@ import z3
 from btor2sieve import implied
 from btor2sieve.implied import Candidate, GenerationOptions
 from btor2sieve.pono import read_model
-from btor2sieve.vocabulary import (build_vocabulary, expression_width_allowed, select_subterms,
-                                   variable_ids)
+from btor2sieve.vocabulary import (build_model_vocabulary, build_vocabulary, expression_width_allowed,
+                                   select_subterms, variable_ids)
 
 
 def prove(hypothesis, expression):
@@ -184,14 +185,20 @@ def test_vocabulary_comes_from_the_subterms_of_p():
 def test_pono_one_bit_circuits_become_plain_predicates():
     x, y, flag = z3.BitVec('s_3', 8), z3.BitVec('i_4', 8), z3.BitVec('s_5', 1)
     bit = lambda formula: z3.If(formula, z3.BitVecVal(1, 1), z3.BitVecVal(0, 1))
+    comparison = z3.Extract(0, 0, x) + flag == 0
+    (unary_xor,) = z3.parse_smt2_string('(assert (= (bvxor (bvcomp s_3 #x07)) #b1))',
+                                       decls={'s_3': x})
     hypothesis = z3.Not(z3.And((~z3.Extract(0, 0, x) | flag) == 1,  # A gate: split into its parts.
                                bit(z3.ULT(x, 7)) == 1,
-                               ~bit(x == y) == 1))
+                               ~bit(x == y) == 1,
+                               comparison, unary_xor))
     predicates = {p.sexpr() for p in build_vocabulary(hypothesis).predicates}
     assert '(bvult s_3 #x07)' in predicates
     assert '(= s_3 i_4)' in predicates
     assert '(= s_5 #b1)' in predicates
-    assert not any('bvnot' in p or 'ite' in p for p in predicates)
+    assert (x == z3.BitVecVal(7, x.sort())).sexpr() in predicates
+    assert comparison.sexpr() in predicates
+    assert not any('bvnot' in p or 'ite' in p or 'bvxor' in p for p in predicates)
 
 
 # --- Bounded (matched-budget) profile ---------------------------------------
@@ -212,6 +219,48 @@ def test_selected_vocabulary_stays_within_the_selected_subterms():
     candidates = list(implied.generate_implied_candidates(hypothesis, budget))
     assert candidates
     assert all(set(candidate.source_nodes) <= permitted for candidate in candidates)
+
+
+def test_matched_discovery_handles_deep_one_bit_negation():
+    word = z3.BitVec('s_3', 8)
+    comparison = z3.ULT(word, 7)
+    circuit = z3.If(comparison, z3.BitVecVal(1, 1), z3.BitVecVal(0, 1))
+    for _ in range(1_500):
+        circuit = ~circuit
+    hypothesis = circuit == 1
+    options = matched(max_candidates=2, max_queries=1)
+
+    property_result = implied.discover_implied_candidates(hypothesis, options)
+    model_result = implied.discover_model_candidates(hypothesis, hypothesis, options)
+
+    for result in (property_result, model_result):
+        assert result.candidates[0].expr.eq(comparison)
+        assert result.candidates[0].source_nodes == (3,)
+
+
+def test_matched_vocabularies_visit_shared_subterms_once_per_traversal(monkeypatch):
+    left, right = z3.BitVecs('s_3 s_4', 1)
+    circuit = left
+    for _ in range(12):
+        circuit = (circuit & left) | (circuit ^ right)
+    hypothesis = circuit == 1
+    visits = Counter()
+    children = z3.ExprRef.children
+
+    def counted_children(term):
+        key = term.get_id()
+        visits[key] += 1
+        assert visits[key] <= 2
+        return children(term)
+
+    monkeypatch.setattr(z3.ExprRef, 'children', counted_children)
+    property_vocabulary = build_vocabulary(hypothesis, max_terms=8, max_width=8)
+    visits.clear()
+    model_vocabulary = build_model_vocabulary(hypothesis, left == 1, max_terms=8, max_width=8)
+    for vocabulary in (property_vocabulary, model_vocabulary):
+        assert all(any(predicate.eq(flag == 1) for predicate in vocabulary.predicates)
+                   for flag in (left, right))
+        assert all(not predicate.eq(hypothesis) for predicate in vocabulary.predicates)
 
 
 @pytest.mark.parametrize('queries', [1, 2, 3, 5, 10])

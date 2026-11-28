@@ -187,6 +187,9 @@ Results go to `verify.json` and `verify.csv`. Generated BTOR2 files are kept
 only with `--keep-files`, after an inconsistency, or after a Pono error. The
 model files must be unchanged since extraction (SHA-256 is checked). Pono's
 exit code is not a verdict (it is 0 for `sat`), so its printed verdict is read.
+In verification report schema 2, `consistent` is `null` (blank in CSV) when either side has no definite
+verdict. An engine error, a source report error, or a definite mismatch makes
+`verify` exit with status 1. A timeout or `unknown` alone leaves the comparison open.
 
 ## Evaluate a benchmark collection
 
@@ -225,15 +228,18 @@ that is 2). An explicit `--jobs` that does not fit is rejected before any output
 is created, because overcommitted workers can trigger the kernel's out-of-memory
 killer, which may also kill unrelated programs.
 
-**Resource limits** (Linux only) apply to extraction, not replay. Memory is
-sampled every 0.1 s together with the kernel's peak-resident record, and CPU time
-is backed by a kernel limit. The first limit exceeded stops that benchmark, which
+**Resource limits** (Linux only) apply to extraction. The supervisor samples
+resident and swapped memory across the worker's process group every 0.1 s and
+checks the kernel's peak RSS at exit, including process startup. A short-lived
+combined peak between samples can still go unobserved. The CPU budget includes
+child processes. Replay runs separately. The first limit exceeded stops that benchmark, which
 is recorded as `memory-limit`, `cpu-limit`, or `wall-limit`: its unreported
 obligations are deleted, it is not replayed, and `comparison.csv` lists it with
 that `outcome`. That is a benchmark outcome, not a tool failure; but if no
 benchmark completes its search, the evaluation is incomplete and exits with 1. A
 process killed by anything else (such as the system OOM killer) is a failure.
-Every benchmark records its CPU time, wall time, and peak memory in
+Every benchmark has a comparison row, including inputs that fail before a
+property summary exists. Available measurements are recorded in
 `run-status.json` and as `cpu_seconds`, `wall_seconds`, and `peak_memory_mib` in
 `comparison.csv`. Direct `btor2sieve extract`/`batch` runs have no process-wide
 limits.

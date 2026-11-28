@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -21,18 +22,52 @@ behavior, pids = sys.argv[1:3]
 out = pathlib.Path(sys.argv[sys.argv.index("--out") + 1])
 (out / "obligations").mkdir(parents=True)
 (out / "obligations" / "m0000-00001.smt2").write_text("(check-sat)\\n")
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+if behavior == "nonconcurrent-memory":
+    hoard = bytearray(36 << 20)
+    del hoard
+child_code = "import time; time.sleep(60)"
+cpu_work = "import time\\nuntil = time.process_time() + {}\\nwhile time.process_time() < until: pass"
+if behavior in {"combined-memory", "nonconcurrent-memory"}:
+    child_code = "import time; hoard = bytearray(36 << 20); time.sleep(60)"
+elif behavior == "child-memory":
+    child_code = "import time; hoard = bytearray(128 << 20); time.sleep(60)"
+elif behavior == "final-child-memory":
+    child_code = "hoard = bytearray(128 << 20)"
+elif behavior == "child-cpu":
+    child_code = "while True: pass"
+elif behavior == "waited-cpu":
+    child_code = cpu_work.format(0.65)
+elif behavior == "final-child-cpu":
+    child_code = cpu_work.format(1.2)
+child = subprocess.Popen([sys.executable, "-c", child_code])
 pathlib.Path(pids).write_text(f"{os.getpid()} {child.pid}")
 if behavior == "memory":
     hoard = bytearray(256 << 20)
     time.sleep(60)
+elif behavior == "combined-memory":
+    hoard = bytearray(36 << 20)
+    time.sleep(60)
+elif behavior == "nonconcurrent-memory":
+    time.sleep(0.5)
+elif behavior == "final-memory":
+    hoard = bytearray(128 << 20)
+elif behavior in {"final-child-memory", "final-child-cpu"}:
+    sys.exit(child.wait())
+elif behavior == "final-cpu":
+    exec(cpu_work.format(1.2))
+elif behavior == "waited-cpu":
+    child.wait()
+    subprocess.run([sys.executable, "-c", child_code], check=True)
+    time.sleep(60)
 elif behavior == "cpu":
     while True:
         pass
-elif behavior == "wall":
+elif behavior in {"wall", "child-memory", "child-cpu", "setup-failure"}:
     time.sleep(60)
 elif behavior == "killed":
     os.kill(os.getpid(), 9)
+elif behavior == "failed":
+    sys.exit(2)
 """
 
 
@@ -59,10 +94,18 @@ def alive(pid):
         return False
 
 
+def assert_stopped(pids):
+    deadline = time.monotonic() + 3
+    while any(alive(pid) for pid in pids):
+        assert time.monotonic() < deadline, f"surviving workers or descendants: {pids}"
+        time.sleep(0.02)
+
+
 # --- Resource limits ---------------------------------------------------------------
 
-def run_with_worker(tmp_path, monkeypatch, behavior, **limits):
-    module = runner()
+def run_with_worker(tmp_path, monkeypatch, behavior, *, module=None, **limits):
+    if module is None:
+        module = runner()
     model = tmp_path / "one.btor2"
     model.write_text(MODEL)
     worker = tmp_path / "worker.py"
@@ -86,7 +129,11 @@ def run_with_worker(tmp_path, monkeypatch, behavior, **limits):
 
 @pytest.mark.parametrize("behavior, limits, outcome", [
     ("memory", {"memory_limit_mib": 64}, "memory-limit"),
+    ("child-memory", {"memory_limit_mib": 64}, "memory-limit"),
+    ("combined-memory", {"memory_limit_mib": 64}, "memory-limit"),
     ("cpu", {"cpu_limit_s": 1}, "cpu-limit"),
+    ("child-cpu", {"cpu_limit_s": 1}, "cpu-limit"),
+    ("waited-cpu", {"cpu_limit_s": 1}, "cpu-limit"),
     ("wall", {"wall_limit_s": 1}, "wall-limit"),
 ])
 def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkeypatch, behavior, limits, outcome):
@@ -100,14 +147,14 @@ def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkey
     assert receipt["status"] == outcome
     usage = receipt["resources"]
     assert usage["exceeded"] == outcome
-    if behavior == "memory":
+    if outcome == "memory-limit":
         assert usage["peak_memory_bytes"] > 64 << 20
-    elif behavior == "cpu":
+    elif outcome == "cpu-limit":
         assert 1 <= usage["cpu_seconds"] < 2.5
     else:
         assert usage["wall_seconds"] >= 1 and usage["cpu_seconds"] < 1
     # The whole process group is gone, and nothing was replayed.
-    assert not any(alive(pid) for pid in pids)
+    assert_stopped(pids)
     assert not any(command[3] == "replay" for command in launched)
     directory = out / "models/m0000"
     assert receipt["discarded_obligations"] == 1
@@ -123,14 +170,103 @@ def test_exceeded_limit_kills_worker_and_is_recorded_as_outcome(tmp_path, monkey
     assert outcome in (out / "report.html").read_text()
 
 
-def test_external_sigkill_below_limits_remains_a_failure(tmp_path, monkeypatch):
-    (run, rows, failed), out, launched, pids, _ = run_with_worker(tmp_path, monkeypatch, "killed")
+@pytest.mark.parametrize("behavior, limits, outcome, metric, threshold", [
+    ("final-memory", {"memory_limit_mib": 64}, "memory-limit", "peak_memory_bytes", 64 << 20),
+    ("final-child-memory", {"memory_limit_mib": 64}, "memory-limit", "peak_memory_bytes", 64 << 20),
+    ("final-cpu", {"cpu_limit_s": 1}, "cpu-limit", "cpu_seconds", 1),
+    ("final-child-cpu", {"cpu_limit_s": 1}, "cpu-limit", "cpu_seconds", 1),
+])
+def test_wait4_can_detect_a_limit_after_successful_exit(
+        tmp_path, monkeypatch, behavior, limits, outcome, metric, threshold):
+    module = runner()
+    monkeypatch.setattr(module, "_sample", lambda pgid, groups: (0, 0))
+    (run, _, failed), out, launched, pids, _ = run_with_worker(
+        tmp_path, monkeypatch, behavior, module=module, **limits)
+    receipt = json.loads((out / "run-status.json").read_text())["models"][0]
+    assert failed and run["outcomes"] == {outcome: 1}
+    assert receipt["status"] == outcome and receipt["returncode"] == 0
+    assert receipt["resources"][metric] > threshold
+    assert receipt["discarded_obligations"] == 1
+    assert all(command[3] != "replay" for command in launched)
+    assert_stopped(pids)
+
+
+def test_worker_cleanup_does_not_count_against_wall_limit(tmp_path, monkeypatch):
+    module = runner()
+    reap = module._stop_and_reap
+
+    def reap_slowly(process):
+        usage = reap(process)
+        time.sleep(1.1)
+        return usage
+
+    monkeypatch.setattr(module, "_stop_and_reap", reap_slowly)
+    (_, _, _), out, _, pids, seconds = run_with_worker(
+        tmp_path, monkeypatch, "failed", module=module, wall_limit_s=1)
+    receipt = json.loads((out / "run-status.json").read_text())["models"][0]
+    assert seconds > 1
+    assert receipt["resources"]["wall_seconds"] < 1
+    assert receipt["resources"]["exceeded"] is None
+    assert_stopped(pids)
+
+
+def test_memory_peaks_at_different_times_are_not_added(tmp_path):
+    # An extraction's wait4 peak includes fork/exec startup, so run the
+    # supervisor in a fresh interpreter independent of pytest's memory use.
+    controller = f"""import sys
+from pathlib import Path
+sys.path.insert(0, {str(ROOT / 'tests')!r})
+from test_parallel_runner import assert_stopped, pytest, run_with_worker
+with pytest.MonkeyPatch.context() as monkeypatch:
+    _, _, _, pids, _ = run_with_worker(Path({str(tmp_path)!r}), monkeypatch,
+                                      'nonconcurrent-memory', memory_limit_mib=64)
+    assert_stopped(pids)
+"""
+    result = subprocess.run([sys.executable, "-c", controller], text=True, capture_output=True, timeout=10,
+                            env=dict(os.environ, PYTHONPATH=str(ROOT / "src")))
+    assert result.returncode == 0, result.stdout + result.stderr
+    status = tmp_path / "evaluation/implied-constraints/run-status.json"
+    receipt = json.loads(status.read_text())["models"][0]
+    assert receipt["returncode"] == 0
+    assert receipt["resources"]["exceeded"] is None
+    assert 36 << 20 < receipt["resources"]["peak_memory_bytes"] <= 64 << 20
+
+
+@pytest.mark.parametrize("behavior, code", [("killed", -signal.SIGKILL), ("failed", 2)])
+def test_abnormal_exit_below_limits_cleans_only_worker_group(tmp_path, monkeypatch, behavior, code):
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                          start_new_session=True) as unrelated:
+        try:
+            (run, _, failed), out, _, pids, _ = run_with_worker(tmp_path, monkeypatch, behavior)
+            assert_stopped(pids)
+            assert unrelated.poll() is None
+        finally:
+            unrelated.terminate()
     assert failed and run["status"] == "failed"
     receipt = json.loads((out / "run-status.json").read_text())["models"][0]
-    assert receipt["status"] == "failed" and receipt["returncode"] == -9
+    assert receipt["status"] == "failed" and receipt["returncode"] == code
     assert receipt["resources"]["exceeded"] is None
     assert run["resource_limits"] == []
     assert any("Cannot read extraction report" in error["error"] for error in run["errors"])
+
+
+def test_limit_setup_failure_cleans_worker_group(tmp_path, monkeypatch):
+    def reject_limits(pid, kind, limits):
+        deadline = time.monotonic() + 3
+        pids = tmp_path / "pids"
+        while not pids.exists() or len(pids.read_text().split()) != 2:
+            assert time.monotonic() < deadline, "worker did not start a descendant"
+            time.sleep(0.02)
+        raise PermissionError("prlimit denied")
+
+    monkeypatch.setattr(resource, "prlimit", reject_limits)
+    (run, _, failed), out, launched, pids, _ = run_with_worker(tmp_path, monkeypatch, "setup-failure")
+    receipt = json.loads((out / "run-status.json").read_text())["models"][0]
+    assert failed and run["outcomes"] == {"failed": 1}
+    assert receipt["error"] == "Worker failed: PermissionError: prlimit denied"
+    assert run["resource_limits"] == []
+    assert all(command[3] != "replay" for command in launched)
+    assert_stopped(pids)
 
 
 def test_completed_extraction_records_exact_usage_and_replays(tmp_path, monkeypatch):

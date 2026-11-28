@@ -10,10 +10,10 @@ The original corpus and its manifest have been removed. The [methods](METHODS.md
 ```sh
 python scripts/evaluate.py --out results/my-evaluation
 python -m btor2sieve batch examples/*.btor2 --out results/my-demo \
-  --scopes property,model,initial,transition --reuse
+  --method implied --reuse
 ```
 
-The current evaluation writes `evaluation.json`, `comparison.csv`, and the default method directories `word-level/semantic/` and `implied-constraints/`, each containing `report.html`, `summary.csv`, `families.csv`, `constraints.csv`, and replay receipts. Selecting `--methods syntax semantic` produces `word-level/syntax/` and `word-level/semantic/` for the original method's ablation. The demo writes its all-scope report to `results/my-demo/report.html`. New timings and environment details will differ from this historical run.
+The current evaluation writes `evaluation.json`, `comparison.csv`, and the `implied-constraints/` directory with its HTML, CSV and replay reports. The demo writes the property results to `results/my-demo/report.html`.
 
 ## Corpus and configuration
 
