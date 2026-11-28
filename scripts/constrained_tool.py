@@ -17,11 +17,11 @@ from btor2sieve import pipeline, verify
 from btor2sieve.implied import BUDGET_NAMES, GenerationOptions
 from btor2sieve.pono import ENGINES, scan, sha256_file
 from btor2sieve.replay import replay
+from scripts.end_to_end_summary import REPLAY_TIMEOUT_MS
 from scripts.full_suite_trial import _constraints
 
 
 BACKENDS = ("z3", "cvc5")
-REPLAY_TIMEOUT_MS = 5000
 _TRIAL_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, MemoryError, z3.Z3Exception)
 
 

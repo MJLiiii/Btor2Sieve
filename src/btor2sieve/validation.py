@@ -240,8 +240,8 @@ def replay_smt2(text: str, timeout_ms: int = 1000, backend: str = "z3") -> Repla
     """Replay one assertion set in a fresh solver; never trust file comments."""
     start = perf_counter()
     try:
-        if timeout_ms <= 0:
-            raise ValueError("timeout_ms must be positive")
+        if timeout_ms < 0:
+            raise ValueError("timeout_ms must be nonnegative (0 disables the timeout)")
         if backend == "z3":
             solver = _solver(timeout_ms)
             solver.from_string(text)

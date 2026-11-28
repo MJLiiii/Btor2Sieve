@@ -145,7 +145,7 @@ def test_cleans_group_after_leader_exit(supervisor, tmp_path, inherits_pipes):
 
 
 @pytest.mark.parametrize("phase_name", ["extraction", "replay", "staging", "solving", None])
-def test_memory_cap_samples_group_only_in_extraction(supervisor, tmp_path, phase_name):
+def test_memory_cap_samples_group_in_every_phase(supervisor, tmp_path, phase_name):
     phase, pids = tmp_path / "phase", tmp_path / "pids"
     result = supervisor.run_tool(command("""
         from pathlib import Path
@@ -159,7 +159,7 @@ def test_memory_cap_samples_group_only_in_extraction(supervisor, tmp_path, phase
         print('sat')
     """, phase, pids, phase_name or "extraction"), timeout_seconds=3,
         phase_file=phase if phase_name else None, memory_limit_mib=64)
-    assert result["verdict"] == ("oom" if phase_name == "extraction" else "sat")
+    assert result["verdict"] == "oom" and result["stage"] == "execution"
     assert result["phase"] == (phase_name or "solving")
     assert_stopped(pids)
 
@@ -168,6 +168,8 @@ def test_cleans_group_when_monitoring_raises(supervisor, monkeypatch, tmp_path):
     phase, pids = tmp_path / "phase", tmp_path / "pids"
 
     def fail_sample(*args):
+        if not pids.exists():
+            return 0, 0
         raise RuntimeError("sampling failed")
 
     monkeypatch.setattr(supervisor, "_sample", fail_sample)
@@ -181,3 +183,79 @@ def test_cleans_group_when_monitoring_raises(supervisor, monkeypatch, tmp_path):
             time.sleep(60)
         """, phase, pids), timeout_seconds=2, phase_file=phase)
     assert_stopped(pids)
+
+
+FALLBACK = command("print('unsat')")
+
+
+def worker(phase, body):
+    """A constrained-worker stand-in that announces a phase, then runs `body`."""
+    return command(f"""
+        from pathlib import Path
+        import os, sys, time
+        Path(sys.argv[1]).write_text(sys.argv[2])
+        {body}
+    """, phase, "extraction")
+
+
+def test_preparation_budget_falls_back_to_direct_solver(supervisor, tmp_path):
+    phase = tmp_path / "phase"
+    result = supervisor.run_tool(worker(phase, "time.sleep(60)"), timeout_seconds=3, phase_file=phase,
+                                 prepare_seconds=0.3, fallback_command=FALLBACK)
+    assert result["verdict"] == "unsat" and result["stage"] == "fallback" and result["phase"] == "solving"
+    record = result["fallback"]
+    assert record["reason"] == "preparation_timeout" and record["phase"] == "extraction"
+    assert 0.3 <= record["seconds"] <= result["seconds"] < 3
+
+
+def test_preparation_failure_falls_back_with_its_diagnostic(supervisor, tmp_path):
+    phase = tmp_path / "phase"
+    result = supervisor.run_tool(worker(phase, "print('replay failed', file=sys.stderr); sys.exit(1)"),
+                                 timeout_seconds=3, phase_file=phase, prepare_seconds=1,
+                                 fallback_command=FALLBACK)
+    assert result["verdict"] == "unsat" and result["fallback"]["reason"] == "preparation_error"
+    assert result["fallback"]["returncode"] == 1 and result["fallback"]["detail"] == "replay failed"
+
+
+def test_preparation_memory_limit_falls_back(supervisor, tmp_path):
+    phase = tmp_path / "phase"
+    result = supervisor.run_tool(worker(phase, "memory = bytearray(96 << 20); time.sleep(60)"),
+                                 timeout_seconds=3, phase_file=phase, memory_limit_mib=64,
+                                 prepare_seconds=2, fallback_command=FALLBACK)
+    assert result["verdict"] == "unsat" and result["fallback"]["reason"] == "preparation_oom"
+
+
+def test_fallback_only_gets_the_time_left(supervisor, tmp_path):
+    phase = tmp_path / "phase"
+    result = supervisor.run_tool(worker(phase, "time.sleep(60)"), timeout_seconds=0.8, phase_file=phase,
+                                 prepare_seconds=0.4, fallback_command=command("import time; time.sleep(60)"))
+    assert result["verdict"] == "timeout" and result["stage"] == "fallback"
+    assert 0.8 <= result["seconds"] < 1.5
+
+
+def test_solving_worker_is_not_replaced_after_the_preparation_budget(supervisor, tmp_path):
+    phase = tmp_path / "phase"
+    result = supervisor.run_tool(command("""
+        from pathlib import Path
+        import os, sys
+        Path(sys.argv[1]).write_text('solving')
+        os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(0.6); print("sat")'])
+    """, phase), timeout_seconds=3, phase_file=phase, prepare_seconds=0.2, fallback_command=FALLBACK)
+    assert result["verdict"] == "sat" and result["stage"] == "execution" and "fallback" not in result
+
+
+def test_solver_crash_after_preparation_is_not_a_fallback(supervisor, tmp_path):
+    phase = tmp_path / "phase"
+    result = supervisor.run_tool(command("""
+        from pathlib import Path
+        import sys
+        Path(sys.argv[1]).write_text('solving')
+        sys.exit(3)
+    """, phase), timeout_seconds=3, phase_file=phase, prepare_seconds=1, fallback_command=FALLBACK)
+    assert result["verdict"] == "error" and result["stage"] == "execution"
+
+
+def test_fallback_requires_a_budget_inside_the_deadline(supervisor, tmp_path):
+    with pytest.raises(ValueError, match="preparation budget"):
+        supervisor.run_tool(FALLBACK, timeout_seconds=1, phase_file=tmp_path / "phase",
+                            prepare_seconds=1, fallback_command=FALLBACK)

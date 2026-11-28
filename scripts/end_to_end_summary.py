@@ -21,6 +21,11 @@ PHASES = ("startup", "extraction", "replay", "staging", "solving")
 RESULT_FIELDS = {"verdict", "seconds", "stage", "phase", "returncode", "detail"}
 REPLAY_BACKENDS = ("z3", "cvc5")
 PONO_RETURN_CODES = {"sat": 0, "unsat": 1, "unknown": 255}
+REPLAY_TIMEOUT_MS = 0  # Replay obligations without a per-check timeout, like extraction.
+PREPARATION = ("startup", "extraction", "replay", "staging")
+FALLBACK_REASONS = ("preparation_timeout", "preparation_oom", "preparation_error")
+# Measured tool behaviour that is reported but does not invalidate the run.
+NONFATAL_ISSUES = frozenset({"tool_error", "preparation_error", "late_verdict"})
 SHA256 = re.compile(r"[0-9a-f]{64}")
 Key = tuple[str, int, str, int]
 
@@ -34,6 +39,7 @@ class Result:
     phase: str | None = None
     late_verdict: str | None = None
     inferred: bool = False
+    fallback: str | None = None
 
 
 INFERRED_TIMEOUT = Result("timeout", stage="skipped", inferred=True)
@@ -126,7 +132,7 @@ def _evidence_error(evidence, property_id, input_sha256):
         if not isinstance(receipt, Mapping) or receipt.get("status") != "passed":
             return f"{backend} replay did not pass"
         if (type(receipt.get("returncode")) is not int or receipt["returncode"] != 0
-                or type(receipt.get("timeout_ms")) is not int or receipt["timeout_ms"] != 5000
+                or type(receipt.get("timeout_ms")) is not int or receipt["timeout_ms"] != REPLAY_TIMEOUT_MS
                 or not _count(receipt.get("checked")) or receipt["checked"] != obligations
                 or not _count(receipt.get("mismatched")) or receipt["mismatched"] != 0):
             return f"{backend} replay has inconsistent counts or settings"
@@ -142,7 +148,29 @@ def _evidence_error(evidence, property_id, input_sha256):
     return None
 
 
-def _read_result(row, key, side, timeout_seconds, issues):
+def _replay_mismatch(evidence):
+    """Return a description when either replay disagreed with an accepted verdict."""
+    replay = evidence.get("replay") if isinstance(evidence, Mapping) else None
+    if not isinstance(replay, Mapping):
+        return None
+    mismatched = [backend for backend in REPLAY_BACKENDS if isinstance(replay.get(backend), Mapping)
+                  and isinstance(replay[backend].get("mismatched"), int) and replay[backend]["mismatched"] > 0]
+    return f"Replay mismatch with {', '.join(mismatched)}" if mismatched else None
+
+
+def _fallback_reason(raw, seconds, prepare_seconds):
+    record = raw.get("fallback")
+    if (not isinstance(record, Mapping) or record.get("reason") not in FALLBACK_REASONS
+            or record.get("phase") not in PREPARATION or not _seconds(record.get("seconds"))
+            or record["seconds"] > seconds):
+        return None
+    if record["reason"] == "preparation_timeout" and prepare_seconds is not None \
+            and record["seconds"] < prepare_seconds:
+        return None
+    return record["reason"]
+
+
+def _read_result(row, key, side, timeout_seconds, issues, prepare_seconds=None):
     raw = row.get(side)
     context = {**_key_details(key), "side": side}
     if not isinstance(raw, Mapping) or RESULT_FIELDS - raw.keys():
@@ -160,7 +188,22 @@ def _read_result(row, key, side, timeout_seconds, issues):
         return Result("invalid")
 
     solver_seconds = seconds if side == "baseline" and stage == "execution" and returncode is not None else None
-    result = Result(verdict, seconds, solver_seconds, stage, phase)
+    if stage not in (("execution",) if side == "baseline" else ("execution", "fallback")):
+        issues.append({"code": "invalid_result", **context, "detail": f"Unexpected stage {stage!r}"})
+        return Result("invalid", seconds, solver_seconds, stage, phase)
+    fallback = None
+    if stage == "fallback":
+        fallback = _fallback_reason(raw, seconds, prepare_seconds)
+        if fallback is None or phase != "solving":
+            issues.append({"code": "invalid_result", **context, "detail": "Invalid fallback record"})
+            return Result("invalid", seconds, solver_seconds, stage, phase)
+        mismatch = _replay_mismatch(raw.get("evidence"))
+        if mismatch is not None:
+            issues.append({"code": "replay_mismatch", **context, "detail": mismatch})
+        if fallback == "preparation_error":
+            issues.append({"code": "preparation_error", **context, "phase": raw["fallback"]["phase"],
+                           "detail": raw["fallback"].get("detail")})
+    result = Result(verdict, seconds, solver_seconds, stage, phase, fallback=fallback)
     if side == "baseline" and raw.get("evidence") is not None:
         issues.append({"code": "invalid_evidence", **context, "detail": "Unexpected baseline evidence"})
         return Result("invalid", seconds, solver_seconds, stage, phase)
@@ -168,18 +211,15 @@ def _read_result(row, key, side, timeout_seconds, issues):
     if verdict == "error":
         issues.append({"code": "tool_error", **context, "stage": stage, "phase": phase,
                        "returncode": returncode, "detail": detail})
-    elif verdict == "oom" and (side != "constrained" or phase != "extraction"):
-        issues.append({"code": "invalid_result", **context, "detail": "OOM outside constrained extraction"})
-        return Result("invalid", seconds, solver_seconds, stage, phase)
 
     if verdict in PONO_RETURN_CODES:
-        if phase != "solving" or stage != "execution" or returncode not in (0, PONO_RETURN_CODES[verdict]):
+        if phase != "solving" or returncode not in (0, PONO_RETURN_CODES[verdict]):
             issues.append({"code": "invalid_result", **context, "detail": "Invalid solver phase, stage, or exit status"})
             return Result("invalid", seconds, solver_seconds, stage, phase)
         if seconds > timeout_seconds:
             issues.append({"code": "late_verdict", **context, "verdict": verdict, "seconds": seconds})
             return Result("timeout", seconds, solver_seconds, stage, phase, late_verdict=verdict)
-        if side == "constrained":
+        if side == "constrained" and stage == "execution":
             error = _evidence_error(raw.get("evidence"), key[1], row["input_sha256"])
             if error is not None:
                 issues.append({"code": "invalid_evidence", **context, "detail": error})
@@ -209,13 +249,13 @@ def _check_skip_sources(trials, skip_source, issues):
             continue
         source = trials.get((*key[:3], skip_source), {})
         if not all(side in source and source[side].verdict == "timeout" and not source[side].inferred
-                   and source[side].stage == "execution" for side in SIDES):
+                   and source[side].stage in ("execution", "fallback") for side in SIDES):
             issues.append({"code": "invalid_skip", **_key_details(key),
                            "detail": f"Repetition {skip_source} did not time out on both sides"})
             trials[key] = {side: Result("invalid") for side in SIDES}
 
 
-def _collect(rows, expected, order, timeout_seconds, bound, issues, skip_source=None):
+def _collect(rows, expected, order, timeout_seconds, bound, issues, skip_source=None, prepare_seconds=None):
     indexed, repeated, raw_count = _index_rows(rows, expected, issues)
     trials = {}
     hashes = defaultdict(set)
@@ -246,7 +286,8 @@ def _collect(rows, expected, order, timeout_seconds, bound, issues, skip_source=
         if "skipped" in row:
             trials[key] = _skipped_result(row, key, skip_source, issues)
             continue
-        trials[key] = {side: _read_result(row, key, side, timeout_seconds, issues) for side in SIDES}
+        trials[key] = {side: _read_result(row, key, side, timeout_seconds, issues, prepare_seconds)
+                       for side in SIDES}
     _check_skip_sources(trials, skip_source, issues)
     conflicting_inputs = set()
     for (model, prop), digests in hashes.items():
@@ -283,6 +324,7 @@ def _per_side(results, penalty):
         "solved": sum(outcomes[verdict] for verdict in DEFINITE),
         "late_verdicts": sum(result.late_verdict is not None for result in results),
         "inferred_timeouts": sum(result.inferred for result in results),
+        "fallbacks": {reason: sum(result.fallback == reason for result in results) for reason in FALLBACK_REASONS},
         "par2_seconds": fsum((result.seconds if result.verdict in DEFINITE else penalty) / len(results)
                              for result in results) if results else None,
         "tool_timing": {"samples": len(tool), "median_seconds": median(tool) if tool else None},
@@ -313,13 +355,17 @@ def _metrics(pairs, penalty):
     }
 
 
-def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound, skip_source=None):
+def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound, skip_source=None,
+               prepare_seconds=None):
     engines, order = tuple(engines), tuple(order)
     expected = _configuration(manifest, engines, order, timeout_seconds, bound)
     issues = []
     if skip_source is not None and (type(skip_source) is not int or not 1 <= skip_source < len(order)):
         raise ValueError("Expected a skip source repetition before the last repetition")
-    trials, observed, raw_count = _collect(rows, expected, order, timeout_seconds, bound, issues, skip_source)
+    if prepare_seconds is not None and (not _seconds(prepare_seconds) or not 0 < prepare_seconds < timeout_seconds):
+        raise ValueError("Expected a preparation budget shorter than the timeout")
+    trials, observed, raw_count = _collect(rows, expected, order, timeout_seconds, bound, issues, skip_source,
+                                           prepare_seconds)
     conflicts = _verdict_conflicts(trials)
     issues.extend(conflicts)
     by_engine = {engine: [] for engine in engines}
@@ -333,6 +379,7 @@ def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound, skip_s
         "timeout_seconds": timeout_seconds,
         "baseline_first": list(order),
         "skip_after_paired_timeout_in_repetition": skip_source,
+        "preparation_budget_seconds": prepare_seconds,
         "timing": {
             "tool_seconds": "Supervisor wall time per side through observed completion or cutoff",
             "baseline_solver_seconds": "Wall time of completed direct Pono invocations, including parsing",
@@ -341,6 +388,7 @@ def _summarize(rows, *, manifest, engines, order, timeout_seconds, bound, skip_s
         "coverage": {"models": len(manifest), "properties": sum(map(len, manifest.values())),
                      "expected_rows": len(expected), "observed_rows": observed, "raw_rows": raw_count},
         "errors": len(issues),
+        "integrity_errors": sum(issue["code"] not in NONFATAL_ISSUES for issue in issues),
         "issues": issues,
         "definite_verdict_conflicts": len(conflicts),
         "overall": _metrics(list(trials.values()), penalty),
@@ -380,6 +428,11 @@ def _report(summary):
            "with the PAR-2 penalty, have no timing samples, and appear with stage `skipped` under "
            "limits and failures.", ""]
           if summary["skip_after_paired_timeout_in_repetition"] is not None else []),
+        *([f"The constrained tool falls back to direct Pono on the original input when its preparation "
+           f"(startup, extraction, replay and staging) has not finished within "
+           f"{summary['preparation_budget_seconds']:g} s, exceeds the memory limit, or fails. The fallback "
+           "runs for the time left under the same deadline, so preparation time stays in the tool time.", ""]
+          if summary["preparation_budget_seconds"] is not None else []),
         "| Engine | Side | Scheduled | SAT | UNSAT | Unknown | Timeout | OOM | Error | Missing | Invalid | "
         "PAR-2 (s) | Median tool (s) | Tool samples | Median solver (s) | Solver samples |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -401,16 +454,20 @@ def _report(summary):
     for engine, metrics in scopes:
         lines.append(f"| {engine} | {metrics['both_definite']:,} | {metrics['definite_mismatch']:,} | "
                      f"{metrics['baseline_only_solved']:,} | {metrics['constrained_only_solved']:,} |")
-    lines.extend([
-        "", "## Limits and failures", "",
-        "| Side | Outcome | Stage | Phase | Trials |", "|---|---|---|---|---:|",
-    ])
+    lines.extend(["", "## Constrained fallbacks", "",
+                  "| Engine | Preparation timeout | Preparation OOM | Preparation error |", "|---|---:|---:|---:|"])
+    for engine, metrics in scopes:
+        counts = metrics["constrained"]["fallbacks"]
+        lines.append(f"| {engine} | " + " | ".join(f"{counts[reason]:,}" for reason in FALLBACK_REASONS) + " |")
+    lines.extend(["", "## Limits and failures", "",
+                  "| Side | Outcome | Stage | Phase | Trials |", "|---|---|---|---|---:|"])
     for side in SIDES:
         for item in summary["overall"][side]["limits_and_failures"]:
             lines.append(f"| {side} | {item['outcome']} | {item['stage']} | {item['phase']} | {item['trials']:,} |")
     issue_counts = Counter(issue["code"] for issue in summary["issues"])
     lines.extend([
-        "", f"Integrity and tool errors totaled {summary['errors']:,}. "
+        "", f"Issues totaled {summary['errors']:,}, of which {summary['integrity_errors']:,} affect "
+        "data integrity; tool errors, preparation errors and late verdicts are measured outcomes. "
         f"Definite verdicts conflict for {summary['definite_verdict_conflicts']:,} properties.", "",
         *(f"- {code.replace('_', ' ').capitalize()} ({count:,})" for code, count in sorted(issue_counts.items())),
         "", "[Summary data](end_to_end_summary.json) includes per-property solved counts and issue details.", "",
@@ -421,7 +478,7 @@ def _report(summary):
 def write_summary(
     rows: Iterable[Mapping], destination: Path | str, *, manifest: dict[str, list[int]],
     engines: Iterable[str], order: Iterable[bool], timeout_seconds: float, bound: int,
-    skip_source: int | None = None,
+    skip_source: int | None = None, prepare_seconds: float | None = None,
 ) -> dict:
     """Write end-to-end JSON and Markdown summaries for the scheduled pairs.
 
@@ -432,7 +489,8 @@ def write_summary(
     both sides of that source repetition timed out; it counts as a timeout.
     """
     summary = _summarize(rows, manifest=manifest, engines=engines, order=order,
-                         timeout_seconds=timeout_seconds, bound=bound, skip_source=skip_source)
+                         timeout_seconds=timeout_seconds, bound=bound, skip_source=skip_source,
+                         prepare_seconds=prepare_seconds)
     output = Path(destination)
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as staging:

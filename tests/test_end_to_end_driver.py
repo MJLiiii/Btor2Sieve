@@ -58,7 +58,7 @@ def _run_case(tmp_path, monkeypatch, outcomes):
 
     calls = []
 
-    def fake_measure(case, engine, repetition, baseline_first, pono, timeout, workspace):
+    def fake_measure(case, engine, repetition, baseline_first, pono, timeout, workspace, evidence_root):
         calls.append((engine, repetition))
         baseline, constrained = outcomes[engine]
         return dict(model=case.model, property_id=case.property_id, input_sha256=case.digest,
@@ -92,3 +92,43 @@ def test_one_sided_timeout_runs_every_repetition(tmp_path, monkeypatch):
     calls, rows, _ = _run_case(tmp_path, monkeypatch,
                                {"ic3ia": ("timeout", "sat"), "ind": ("unsat", "timeout")})
     assert len(calls) == len(rows) == 8 and not any("skipped" in row for row in rows)
+
+
+def _study(tmp_path, out, scratch, *extra):
+    corpus = tmp_path / "corpus"
+    if not corpus.exists():
+        corpus.mkdir()
+        original = (Path(__file__).resolve().parents[1] / "examples/counter.btor2").read_bytes()
+        (corpus / "counter.btor2").write_bytes(original)
+        (tmp_path / "manifest.json").write_text(json.dumps({"schema_version": 1, "models": {"counter.btor2": {
+            "sha256": sha256(original).hexdigest(), "bad_ids": [11, 14]}}}))
+    return subprocess.run(
+        [sys.executable, "-m", "scripts.run_end_to_end", "--benchmarks", str(corpus),
+         "--manifest", str(tmp_path / "manifest.json"), "--out", str(out), "--scratch", str(scratch),
+         "--workers", "1", "--tool-wall-seconds", "3600", *extra],
+        text=True, capture_output=True, timeout=90)
+
+
+def test_rerun_resumes_finished_cases_and_remeasures_interrupted_ones(tmp_path):
+    out = tmp_path / "study"
+    first = _study(tmp_path, out, tmp_path / "scratch1")
+    assert first.returncode == 0, first.stdout + first.stderr
+    case = out / "cases/m0000/bad-14/trials.jsonl"
+    kept = (out / "cases/m0000/bad-11/trials.jsonl").read_bytes()
+    case.write_text(case.read_text().splitlines()[0] + "\n")  # As if killed after one pair.
+
+    second = _study(tmp_path, out, tmp_path / "scratch2")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "1 of 2 properties already measured, 1 to run" in second.stdout
+    assert (out / "cases/m0000/bad-11/trials.jsonl").read_bytes() == kept
+    assert len(case.read_text().splitlines()) == 8
+    assert len(list((out / "interrupted").rglob("trials.jsonl"))) == 1
+    assert len((out / "verification-trials.jsonl").read_text().splitlines()) == 16
+    assert json.loads((out / "protocol.json").read_bytes())["runs"] == [None, None]
+
+
+def test_rerun_refuses_a_study_with_a_different_protocol(tmp_path):
+    out = tmp_path / "study"
+    assert _study(tmp_path, out, tmp_path / "scratch1").returncode == 0
+    other = _study(tmp_path, out, tmp_path / "scratch2", "--workers", "2")
+    assert other.returncode != 0 and "different protocol" in other.stderr

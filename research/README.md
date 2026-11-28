@@ -91,22 +91,41 @@ all available checks. A SHA-256 manifest inventories the packaged files.
 ### One-hour end-to-end comparison
 
 The full-suite recipe in `scripts/run_c14.sh` sets `--tool-wall-seconds 3600`
-on `scripts.run_end_to_end`. Each input contains exactly one safety property.
-Corpus preparation copies single-property files byte for byte and removes the
-other `bad` directives from multi-property files before either tool starts.
+on `scripts.run_end_to_end` with three workers, each pinned to its own
+physical core. Each input contains exactly one safety property. Corpus
+preparation copies single-property files byte for byte and removes the other
+`bad` directives from multi-property files before either tool starts.
 
 Each repetition launches Pono directly for the baseline. The constrained tool
-starts from the same bytes and performs fresh extraction, checks its evidence
-with Z3 and cvc5, writes the guarded constraints, and executes Pono. All of
-these steps share one monotonic wall deadline starting before process launch.
-A timeout terminates the invocation's process group and records the active
-phase. CPU pinning, engine choice, depth, and repetitions follow the local
-study protocol.
+starts from the same bytes, performs fresh extraction, checks its evidence with
+Z3 and cvc5, writes the guarded constraints, and executes Pono. Extraction and
+both replays run without a per-query timeout. All of these steps share one
+monotonic wall deadline starting before process launch. A timeout terminates
+the invocation's process group and records the active phase. Both sides run
+under the same sampled memory limit of 3 GiB of resident plus swapped memory in
+every phase, and exceeding it records `oom`.
 
-Each property and engine runs the first ABBA repetition in full. If both
-sides reach the deadline there, the remaining repetitions are recorded as
-skipped rather than executed. A skipped record has stage `skipped`, no
-seconds, and no evidence. The summary validates it against its source
-repetition, counts it as a timeout with the PAR-2 penalty, and leaves it out
-of timing medians. Any other first-repetition outcome runs every repetition. HWMCC hardware and competition witness certification are
-outside this timing comparison.
+If the constrained tool has not started solving within 300 seconds, exceeds the
+memory limit before solving, or fails before solving, the supervisor stops it
+and runs direct Pono on the original input for the time left. Such a result has
+stage `fallback`, keeps the preparation time in its tool time, and records why
+and in which phase preparation stopped. The report counts fallbacks by reason.
+A replay mismatch is always an integrity error, even when the tool fell back.
+
+Each property and engine runs the first ABBA repetition in full. If both sides
+reach the deadline there, the remaining repetitions are recorded as skipped
+rather than executed. A skipped record has stage `skipped`, no seconds, and no
+evidence. The summary validates it against its source repetition, counts it as
+a timeout with the PAR-2 penalty, and leaves it out of timing medians. Any other
+first-repetition outcome runs every repetition.
+
+The study directory is named after a digest of the measured code, and a run
+with the same code and protocol resumes it: finished properties are kept,
+interrupted ones move to `interrupted/` and are measured again. The run exits
+nonzero only for integrity problems such as missing or inconsistent records,
+replay mismatches, or conflicting definite verdicts; tool errors and
+preparation failures are reported as measured outcomes.
+
+CPU pinning, engine choice and depth follow the local study protocol. HWMCC
+hardware and competition witness certification are outside this timing
+comparison.

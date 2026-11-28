@@ -31,7 +31,7 @@ def evidence(prop, digest, *, accepted=1, eligible=None, injected=None):
         "accepted": accepted, "eligible": eligible, "injected": injected,
         "unsupported": eligible - injected, "error": None,
         "replay": {backend: dict(status="passed", checked=accepted + 1, mismatched=0,
-                                 outcomes=outcomes.copy(), returncode=0, timeout_ms=5000)
+                                 outcomes=outcomes.copy(), returncode=0, timeout_ms=0)
                    for backend in ("z3", "cvc5")},
     }
 
@@ -123,7 +123,7 @@ def test_timeouts_oom_unknown_and_errors_keep_the_scheduled_denominator(tmp_path
     rows = [
         trial(1, baseline=result("timeout", 10.1), constrained=result("timeout", 10, phase="replay")),
         trial(2, baseline=result("unknown", 3), constrained=result("oom", 3, phase="extraction")),
-        trial(1, prop=4, baseline=result("error", 1, stage="invocation_error", detail="exec failed"),
+        trial(1, prop=4, baseline=result("error", 1, detail="exec failed"),
               constrained=result("timeout", 10, phase="staging")),
         trial(2, prop=4, baseline=result(seconds=4), constrained=result(seconds=2)),
     ]
@@ -135,7 +135,9 @@ def test_timeouts_oom_unknown_and_errors_keep_the_scheduled_denominator(tmp_path
     assert baseline["solved"] == constrained["solved"] == 1
     assert baseline["par2_seconds"] == (3 * 20 + 4) / 4
     assert constrained["par2_seconds"] == (3 * 20 + 2) / 4
-    assert baseline["limits_and_failures"][0]["stage"] == "invocation_error"
+    assert baseline["limits_and_failures"][0] == {"outcome": "error", "stage": "execution", "phase": "solving",
+                                                  "trials": 1}
+    assert summary["integrity_errors"] == 0
     assert constrained["limits_and_failures"] == [
         {"outcome": "oom", "stage": "execution", "phase": "extraction", "trials": 1},
         {"outcome": "timeout", "stage": "execution", "phase": "replay", "trials": 1},
@@ -297,3 +299,79 @@ def test_skipped_record_with_timing_is_invalid(tmp_path):
     summary = write_summary(rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
                             timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1)
     assert [issue["code"] for issue in summary["issues"]] == ["invalid_skip"]
+
+
+def fallback_result(verdict="unsat", seconds=6, *, reason="preparation_timeout", phase="extraction",
+                    prepared=5, evidence=None):
+    raw = dict(result(verdict, seconds), stage="fallback",
+               fallback=dict(reason=reason, phase=phase, seconds=prepared, returncode=None, detail="why"))
+    raw["evidence"] = evidence
+    return raw
+
+
+def fallback_summary(rows, output):
+    return write_summary(rows, output, manifest={MODEL: [3]}, engines=("ic3ia",), order=(True,),
+                         timeout_seconds=TIMEOUT, bound=BOUND, prepare_seconds=5)
+
+
+def test_fallback_solves_count_without_constraint_evidence(tmp_path):
+    row = trial(1, baseline=result("unsat", 2))
+    row["constrained"] = fallback_result()
+    summary = fallback_summary([row], tmp_path)
+    assert summary["errors"] == summary["integrity_errors"] == 0
+    constrained = summary["overall"]["constrained"]
+    assert constrained["solved"] == 1 and constrained["par2_seconds"] == 6
+    assert constrained["fallbacks"] == {"preparation_timeout": 1, "preparation_oom": 0, "preparation_error": 0}
+    assert "falls back to direct Pono" in (tmp_path / "end_to_end_report.md").read_text()
+
+
+def test_preparation_error_fallback_is_reported_but_not_fatal(tmp_path):
+    row = trial(1, baseline=result("unsat"))
+    row["constrained"] = fallback_result(reason="preparation_error", phase="replay", prepared=1)
+    summary = fallback_summary([row], tmp_path)
+    assert [issue["code"] for issue in summary["issues"]] == ["preparation_error"]
+    assert summary["integrity_errors"] == 0
+
+
+def test_replay_mismatch_during_fallback_is_an_integrity_error(tmp_path):
+    row = trial(1, baseline=result("unsat"))
+    mismatch = {"replay": {"z3": {"status": "failed", "mismatched": 1}, "cvc5": {"status": "not_run"}}}
+    row["constrained"] = fallback_result(reason="preparation_error", phase="replay", prepared=1,
+                                         evidence=mismatch)
+    summary = fallback_summary([row], tmp_path)
+    assert {issue["code"] for issue in summary["issues"]} == {"replay_mismatch", "preparation_error"}
+    assert summary["integrity_errors"] == 1
+
+
+@pytest.mark.parametrize("change", [
+    dict(reason="unknown"), dict(phase="solving"), dict(seconds=7), dict(seconds=4),
+])
+def test_invalid_fallback_records_are_rejected(tmp_path, change):
+    row = trial(1)
+    row["constrained"] = fallback_result()
+    row["constrained"]["fallback"].update(change)
+    summary = fallback_summary([row], tmp_path)
+    assert summary["issues"][0]["code"] == "invalid_result" and summary["integrity_errors"] == 1
+
+
+def test_baseline_cannot_fall_back(tmp_path):
+    row = trial(1)
+    row["baseline"] = fallback_result()
+    summary = fallback_summary([row], tmp_path)
+    assert summary["issues"][0]["detail"] == "Unexpected stage 'fallback'"
+
+
+def test_oom_is_a_measured_outcome_on_either_side(tmp_path):
+    row = trial(1, baseline=result("oom", 4), constrained=result("oom", 3))
+    summary = fallback_summary([row], tmp_path)
+    assert summary["errors"] == 0
+    assert summary["overall"]["baseline"]["outcomes"]["oom"] == 1
+
+
+def test_fallback_timeout_can_start_a_repetition_skip(tmp_path):
+    rows = [abba_trial(1, baseline=timeout_result()), *(skipped_trial(rep) for rep in (2, 3, 4))]
+    rows[0]["constrained"] = dict(fallback_result("timeout", TIMEOUT), returncode=None)
+    summary = write_summary(rows, tmp_path, manifest={MODEL: [3]}, engines=("ic3ia",), order=ABBA,
+                            timeout_seconds=TIMEOUT, bound=BOUND, skip_source=1, prepare_seconds=5)
+    assert summary["errors"] == 0
+    assert summary["overall"]["constrained"]["inferred_timeouts"] == 3

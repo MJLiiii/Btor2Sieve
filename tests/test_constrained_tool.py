@@ -99,7 +99,7 @@ os.execv({pono!r}, [{pono!r}, *sys.argv[1:]])
         for receipt in evidence["replay"].values():
             assert receipt == dict(status="passed", checked=evidence["obligations_count"], mismatched=0,
                                    outcomes={"sat": 1, "unsat": evidence["accepted"]},
-                                   returncode=0, timeout_ms=5000)
+                                   returncode=0, timeout_ms=0)
 
         lines = scan(staged.read_text())
         assert [line.id for line in lines if line.op == "bad"] == [8]
@@ -122,7 +122,7 @@ def test_bad_obligation_fails_closed_after_both_replays(tmp_path, monkeypatch, c
     def tamper_then_replay(output, *, backend, timeout_ms, accepted_only):
         assert (work / "phase").read_text() == "replay"
         assert _evidence(work)["replay"][backend]["status"] == "running"
-        assert timeout_ms == 5000 and accepted_only
+        assert timeout_ms == 0 and accepted_only
         if backend == "z3":
             report = json.loads((output / "results.json").read_text())
             (output / report["records"][0]["obligation"]).write_text("(assert false)\n(check-sat)\n")
@@ -145,7 +145,7 @@ def test_bad_obligation_fails_closed_after_both_replays(tmp_path, monkeypatch, c
     for receipt in evidence["replay"].values():
         assert receipt == dict(status="failed", checked=evidence["obligations_count"], mismatched=1,
                                outcomes={"error": 1, "sat": 1, "unsat": evidence["accepted"] - 1},
-                               returncode=1, timeout_ms=5000)
+                               returncode=1, timeout_ms=0)
     captured = capsys.readouterr()
     assert captured.out == ""
     assert evidence["error"] in captured.err
