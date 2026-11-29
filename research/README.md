@@ -137,3 +137,28 @@ preparation failures are reported as measured outcomes.
 CPU pinning, engine choice and depth follow the local study protocol. HWMCC
 hardware and competition witness certification are outside this timing
 comparison.
+
+### Model invariants in Pono: three-arm study
+
+`scripts/run_c14.sh` runs `scripts.run_invariant_study`, which measures whether
+model invariants help Pono. Each single-property input gets three arms:
+`baseline` is the input as is; `induction` adds `constraint C` for every model
+invariant C; `both` also adds `constraint (bad or C)` for every property-implied
+fact. An invariant passed initiation (I and A and not C) and consecution (C and A
+and T and A' and not C'), so it holds in every reachable state and the added
+constraint removes none of them. An arm with nothing injected keeps the input's
+bytes.
+
+Preparation runs once and is not timed as solving. Induction extraction runs per
+model with the C14 matched candidate budgets; implied extraction runs per property
+with no caps and no reuse. Both use 1 s per query and 300 s per model or property.
+Z3 and cvc5 then replay every obligation with 10 s per check, and only invariants
+whose two obligations and two non-vacuity hypotheses match in both solvers, and
+facts whose implication and hypothesis match in both, are injected.
+
+Verification runs ic3ia and ind with bound 1000, 60 s and a 3 GiB sampled memory
+limit per invocation, in four repetitions whose arm order rotates. When all three
+arms end unsolved in the first repetition, the later ones are recorded as skipped.
+Any two arms giving opposite definite verdicts on one property are an integrity
+error, and the run stops automatically on one. The study directory is named after
+the code digest and is resumed by reruns of the same code.

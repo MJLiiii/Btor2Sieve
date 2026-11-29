@@ -1,0 +1,16 @@
+; A 3-bit counter that cycles 0, 1, 2. States 3 to 6 are unreachable but lead to 7,
+; so "cnt != 7" is not inductive on its own; "cnt <= 2" is a 1-inductive invariant.
+1 sort bitvec 1
+2 sort bitvec 3
+3 zero 2
+4 state 2 cnt
+5 init 2 4 3
+6 constd 2 2
+7 eq 1 4 6
+8 one 2
+9 add 2 4 8
+10 ite 2 7 3 9
+11 next 2 4 10
+12 ones 2
+13 eq 1 4 12
+14 bad 13
