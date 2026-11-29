@@ -140,7 +140,7 @@ comparison.
 
 ### Model invariants in Pono: three-arm study
 
-`scripts/run_c14.sh` runs `scripts.run_invariant_study`, which measures whether
+`scripts.run_invariant_study` measures whether
 model invariants help Pono. Each single-property input gets three arms:
 `baseline` is the input as is; `induction` adds `constraint C` for every model
 invariant C; `both` also adds `constraint (bad or C)` for every property-implied
@@ -162,3 +162,18 @@ arms end unsolved in the first repetition, the later ones are recorded as skippe
 Any two arms giving opposite definite verdicts on one property are an integrity
 error, and the run stops automatically on one. The study directory is named after
 the code digest and is resumed by reruns of the same code.
+
+### One hour end to end: three arms
+
+On this branch `scripts/run_c14.sh` runs `scripts.run_end_to_end_arms`, the same
+three arms as complete tools with 3600 s of wall time from launch to verdict.
+Every `induction` or `both` invocation runs `scripts.arm_tool` on its own
+single-property input: induction extraction (matched budgets), for `both` also
+implied extraction for this property, Z3 and cvc5 replay, staging, then Pono, so
+extraction and replay count toward the hour. Extraction and replay use the
+settings of the 60 s study but no separate step budgets; instead a treatment that
+has not started solving after 300 s, exceeds 3 GiB or fails before solving falls
+back to direct Pono on the original input for the time left. Orders, repetitions,
+the skip rule, the memory limit and the integrity rules are those of the 60 s
+study. The summary compares end-to-end times and, where the tool reached solving,
+solving alone (tool time minus its recorded preparation time).
